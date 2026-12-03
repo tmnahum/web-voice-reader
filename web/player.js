@@ -13,6 +13,7 @@ export function createPlayer() {
   let running = false, paused = false, speed = 1, audio, frame, objectUrl, poll;
   let rendition, loadingRendition, clip = 0, currentWords = [], pending = new Map();
   let following = true, viewWords = [], toView = [], fromView = [], speechMode = mode;
+  let queuedImages = null, imageProgress = '', enrichedBuild = false, enriched = null;
   let imageCache = Object.create(null);
   let savedAnchor = null, anchorRequest = null, anchorToken = 0;
   const send = data => $('original').contentWindow?.postMessage({voicesite:true,...data}, '*');
@@ -86,7 +87,14 @@ export function createPlayer() {
   function renderSaved() {
     renderReadTime();
     $('play').disabled = preparing && !words.length;
-    if (preparing) { $('generate-speech').disabled = true; $('generate-speech').textContent = 'Preparing images…'; $('generate-speech').setAttribute('aria-busy', 'true'); return; }
+    if (imageProgress) { $('generate-speech').disabled = true; $('generate-speech').textContent = imageProgress; $('generate-speech').setAttribute('aria-busy', 'true'); return; }
+    if (preparing) { $('generate-speech').disabled = true; $('generate-speech').textContent = 'Loading page text…'; $('generate-speech').setAttribute('aria-busy', 'true'); return; }
+    if (speechMode === mode && queuedImages?.length && rendition?.status === 'complete') {
+      const urls = queuedImages;
+      queuedImages = null;
+      prepareImages(urls, preparation);
+      return;
+    }
     const state = rendition?.status;
     $('generate-speech').disabled = !words.length || rendition?.fullGeneration && state === 'generating' || state === 'complete';
     $('generate-speech').textContent = state === 'complete' ? '✓ Speech saved' : state === 'generating' ? `Saving ${rendition.ready}/${rendition.total}` : state === 'error' ? 'Retry generation' : rendition?.ready ? `Generate speech · ${rendition.ready}/${rendition.total}` : 'Generate speech';
@@ -108,7 +116,7 @@ export function createPlayer() {
   }
   async function ensure() {
     if (rendition) return rendition;
-    if (preparing && !words.length) throw new Error('Images are being prepared. Please try again shortly.');
+    if (preparing && !words.length) throw new Error('Page text is loading. Please try again shortly.');
     if (!snapshot || !words.length) throw new Error('Page is loading. Please try again shortly.');
     if (!loadingRendition) {
       const token = context;
@@ -126,18 +134,51 @@ export function createPlayer() {
   }
   function invalidate() { position = null; completed = false; context++; rendition = loadingRendition = null; clearTimeout(poll); pending.clear(); }
   function acceptWords(value) {
+    preparing = false;
     viewWords = value;
+    if (enrichedBuild) {
+      enrichedBuild = false;
+      if (value.length && speechMode === mode) {
+        enriched = {words:value, mode};
+        if (!running) activateEnriched();
+      }
+    }
+    if (!value.length && !words.length && queuedImages?.length) {
+      const urls = queuedImages;
+      queuedImages = null;
+      speechMode = mode;
+      prepareImages(urls, preparation);
+      return;
+    }
     if (!words.length) { words = value; speechMode = mode; }
     toView = mapReadingWords(words, value);
     fromView = mapReadingWords(value, words);
     restoreView(); renderSaved();
     const token = context;
-    ensure().catch(error => { if (token === context) showError(error.message); });
+    if (words.length) ensure().catch(error => { if (token === context) showError(error.message); });
+  }
+  function activateEnriched() {
+    if (!enriched) return;
+    const next = enriched;
+    enriched = null;
+    index = Math.max(0, mapReadingWords(words, next.words)[index] ?? 0);
+    invalidate();
+    words = next.words;
+    speechMode = next.mode;
+    toView = mapReadingWords(words, viewWords);
+    fromView = mapReadingWords(viewWords, words);
+    const token = context;
+    ensure().then(async saved => {
+      if (token !== context || saved.status === 'complete') return;
+      const value = await api(`/api/speech-renditions/${saved.id}/generate`, {});
+      if (token === context) { rendition = value; renderSaved(); watchSaved(); }
+    }).catch(error => { if (token === context) showError(error.message); });
   }
   async function prepareImages(urls, token) {
     if (token !== preparation) return;
     const page = snapshot, imageText = Object.create(null);
     let failed = 0, cursor = 0;
+    imageProgress = `Reading images 0/${urls.length}…`; renderSaved();
     // Bound browser concurrency; the server serializes local inference.
     await Promise.all(Array.from({length:2}, async () => {
       while (cursor < urls.length && token === preparation) {
@@ -148,11 +189,11 @@ export function createPlayer() {
           imageText[url] = result;
           if (page === snapshot) imageCache[url] = result;
         } catch { failed++; imageText[url] = 'Image description unavailable.'; }
-        if (token === preparation) $('generate-speech').textContent = `Preparing images ${Object.keys(imageText).length}/${urls.length}…`;
+        if (token === preparation) { imageProgress = `Reading images ${Object.keys(imageText).length}/${urls.length}…`; renderSaved(); }
       }
     }));
     if (token !== preparation) return;
-    preparing = false;
+    imageProgress = ''; enrichedBuild = true; preparing = false;
     if (mode === 'reader') surface?.build(imageText);
     else $('original').contentWindow?.postMessage({voicesite:true,type:'build',imageText,token}, '*');
     renderSaved();
@@ -165,11 +206,12 @@ export function createPlayer() {
   function prepare() {
     if (!snapshot) return;
     const token = ++preparation;
-    preparing = true; renderSaved();
+    queuedImages = null; imageProgress = ''; enrichedBuild = false; preparing = true; renderSaved();
     surface?.destroy(); surface = null;
     if (mode === 'reader') {
       surface = readingSurface($('reader'), acceptWords, viewRead, followChanged);
-      prepareImages(surface.images(), token);
+      queuedImages = surface.images();
+      surface.build();
     } else $('original').contentWindow?.postMessage({voicesite:true,type:'images',token}, '*');
   }
   function request(n) {
@@ -188,7 +230,7 @@ export function createPlayer() {
   }
   async function playChunk(n, token, seekIndex) {
     if (token !== generation) return;
-    if (n >= rendition.chunks.length) { reset(); completed = true; index = 0; renderSaved(); watchSaved(); return; }
+    if (n >= rendition.chunks.length) { reset(); activateEnriched(); completed = true; index = 0; renderSaved(); watchSaved(); return; }
     audio?.pause(); audio = null;
     clip = n;
     if (seekIndex === undefined) position = {chunk:n, time:0};
@@ -274,7 +316,9 @@ export function createPlayer() {
   };
   $('voice').onchange = () => {
     const resume = running && !paused;
-    reset(); invalidate(); renderSaved();
+    reset(); invalidate();
+    if (imageProgress || enrichedBuild) prepare();
+    renderSaved();
     if (resume) start(index); else { const token = context; ensure().catch(error => { if (token === context) showError(error.message); }); }
   };
   function closeSpeeds() { $('speed-presets').hidden = true; $('speed').setAttribute('aria-expanded','false'); }
@@ -307,16 +351,19 @@ export function createPlayer() {
     if (event.data.type === 'anchor' && event.data.token === anchorToken) anchorRequest?.(event.data.anchor);
     if (event.data.type === 'follow' && typeof event.data.enabled === 'boolean') followChanged(event.data.enabled);
     if (event.data.type === 'ready') prepare();
-    if (event.data.type === 'images' && event.data.token === preparation && Array.isArray(event.data.urls)) prepareImages([...new Set(event.data.urls.filter(url => typeof url === 'string'))], event.data.token);
+    if (event.data.type === 'images' && event.data.token === preparation && Array.isArray(event.data.urls)) {
+      queuedImages = [...new Set(event.data.urls.filter(url => typeof url === 'string'))];
+      send({type:'build', token:preparation});
+    }
     if (event.data.type === 'words' && event.data.token === preparation && Array.isArray(event.data.words)) acceptWords(event.data.words.filter(w => typeof w.text === 'string' && Number.isInteger(w.sentence)));
     if (event.data.type === 'read' && Number.isInteger(event.data.index) && viewWords[event.data.index]) viewRead(event.data.index);
   });
   $('original').addEventListener('load', () => { if (mode === 'original') prepare(); });
   return {reset, capturePosition, setSnapshot(id) {
-    preparation++; preparing = false; snapshot = id; words = []; viewWords = []; toView = []; fromView = [];
+    preparation++; queuedImages = null; enrichedBuild = false; imageProgress = ''; preparing = false; snapshot = id; enriched = null; words = []; viewWords = []; toView = []; fromView = [];
     savedAnchor = null; imageCache = Object.create(null); index = 0; surface?.destroy(); surface = null; invalidate();
   }, setMode(next) {
-    preparation++; preparing = false; mode = next;
+    preparation++; queuedImages = null; enrichedBuild = false; imageProgress = ''; preparing = false; mode = next;
     surface?.destroy(); surface = null;
     viewWords = []; toView = []; fromView = [];
     renderSaved(); requestAnimationFrame(prepare);
