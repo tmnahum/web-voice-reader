@@ -154,7 +154,8 @@ export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR 
           }
           verificationManager.finish(job.verification, 'ready');
           logEvent('browser.completed', {url:logUrl(finalUrl), status:lastResponse.status, durationMs:Date.now() - started, bytes:body.length, networkBytes:proxy.bytes});
-          return {url:finalUrl, body, type:'text/html; charset=utf-8', rendered:true};
+          const colorScheme = desktop ? await page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : undefined;
+          return {url:finalUrl, body, type:'text/html; charset=utf-8', rendered:true, colorScheme};
         }
         throw new Error('The page did not finish loading readable content. No loading screen was saved.');
       } catch (error) {

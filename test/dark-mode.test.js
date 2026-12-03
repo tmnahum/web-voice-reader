@@ -40,16 +40,17 @@ test('original HTML theme remains reversible when speech initialization fails', 
     dom.window.document.body.addEventListener = () => { throw new Error('Speech unavailable'); };
     assert.throws(() => dom.window.eval(bridge), /Speech unavailable/);
     const send = (dark, source = dom.window.parent) => dom.window.dispatchEvent(new dom.window.MessageEvent('message', {source, data:{voicesite:true, type:'theme', dark}}));
-    const theme = () => [...dom.window.document.head.querySelectorAll('style')].find(style => style.textContent.includes('color-scheme: dark'));
+    const root = dom.window.document.documentElement;
     send(true, null);
-    assert.equal(theme(), undefined);
+    assert.equal(root.style.colorScheme,'');
     send(true);
-    const style = theme();
-    assert.match(style.textContent, /color-scheme: dark/);
+    assert.equal(root.style.colorScheme,'dark');
+    assert.equal(dom.window.document.querySelector('p').style.color,'rgb(224, 229, 220)');
     assert.equal(dom.window.document.querySelector('img').style.filter, 'none');
     send(false);
-    assert.equal(style.isConnected, false);
+    assert.equal(root.style.colorScheme,'');
+    assert.equal(dom.window.document.querySelector('p').style.color,'');
     send(true);
-    assert.equal(style.isConnected, true);
+    assert.equal(root.style.colorScheme,'dark');
   } finally { dom.window.close(); }
 });

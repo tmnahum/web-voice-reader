@@ -73,7 +73,7 @@ If an automatic challenge persists for eight seconds, or a rendered page still l
 
 Every HTML/CSS fetch and redirect validates the destination and all DNS answers, rejects private/reserved addresses and URL credentials, and pins the connection to validated addresses. Redirect chains are limited to six requests and a 45-second overall fetch budget, with individual request timeouts. Declared and decoded response sizes are bounded, and connections are destroyed on completion or failure. Database writes use bound parameters rather than interpolating page content into SQL.
 
-Ordinary automatic HTML captures retain source JavaScript and live resources, including interactions such as dismissing subscription popups. Without scripts captures and browser-rendered captures disable source scripts; a nonce-authorized Voicesite bridge still supports reading, links, and appearance controls. Browser rendering waits for meaningful main content to remain stable for two seconds (five seconds for Reddit), with Reddit requiring a loaded post. Repeated computed styles are shared to avoid inflating the snapshot. The saved composed DOM includes open shadow roots and slotted content and does not rerun source hydration scripts. This preserves what loaded rather than returning to a loading screen; it does not load an entire infinite comment feed. The existing opaque-origin sandbox separates the source page from Voicesite; reader HTML is sanitized. These server protections do not make an untrusted source site safe to visit. Source URLs and query strings are saved verbatim, so URL-embedded tokens become part of the shared snapshot.
+Ordinary automatic HTML captures retain source JavaScript and live resources, including interactions such as dismissing subscription popups. Without scripts captures and browser-rendered captures disable source scripts; a nonce-authorized Voicesite bridge still supports reading, links, and appearance controls. Browser rendering waits for meaningful main content to remain stable for two seconds (five seconds for Reddit), with Reddit requiring a loaded post. Flattened shadow components retain their original inline styles and complete resolved styles in a priority layer. Identical resolved styles are shared without allowing source stylesheet selectors to override them. Browser snapshots retain the capture browser’s light/dark preference for source media queries; turning Voicesite dark mode off removes its overlay without forcing a light palette. The saved composed DOM includes open shadow roots and slotted content and does not rerun source hydration scripts. This preserves what loaded rather than returning to a loading screen; it does not load an entire infinite comment feed. The existing opaque-origin sandbox separates the source page from Voicesite; reader HTML is sanitized. These server protections do not make an untrusted source site safe to visit. Source URLs and query strings are saved verbatim, so URL-embedded tokens become part of the shared snapshot.
 
 ## Before opening this service to other users
 
@@ -210,3 +210,42 @@ Praat/Parselmouth analyzes the whole clip and uses overlap-add resynthesis with 
 `pnpm test` includes parser, API validation, cross-origin rejection, and actual processing/timing tests when `.venv-effects` is installed.
 
 Favicons are saved as image bytes with new snapshots and displayed with the Voicesite open-book badge at bottom right. The home page uses a PNG favicon, with an SVG logo and `/favicon.ico` fallback. Older snapshots recover and cache an icon on first view; that recovered icon may differ from the historical one. Resaving captures the current icon. Failed icon captures use the Voicesite icon.
+
+## Chrome extension: read the current page
+
+Build with `pnpm build:extension`. In Chrome, open `chrome://extensions`, enable
+Developer mode, choose **Load unpacked**, and select this checkout's
+`dist/extension` directory. Pin Voicesite and click its icon on any normal web
+page. Clicking again closes the player. No URL pasting or archive redirect is
+needed for reading.
+
+The floating player reads the current article/main content (or the body when no
+article is identified), with Kokoro voices, speed, pause/resume, word highlighting,
+click-to-read, and follow-reading controls. Ordinary links keep working. Use
+**Refresh text** after dynamic content changes; detected text/DOM changes stop
+playback so old word ranges are not read against a new page. Closing the player
+removes listeners and highlighting and stops audio. Navigating away stops reading.
+Chrome internal pages, the Chrome Web Store, PDF viewers, nested frames, and text
+inside other shadow roots are not supported.
+
+**Save page** sends the public URL to the existing archive API and displays an
+**Open saved page** link without navigating the active tab. Saving uses a server
+capture, so it does not preserve logged-in-only or unsent browser content. It does
+not upload the tab's HTML, cookies, or form values. Reading sends text chunks only
+when playback is requested; it does not require saving a snapshot. Image alt text
+is read when available; extension playback does not run OCR/captioning or create
+persistent speech renditions. Those features remain available in the archive.
+
+Right-click the extension icon → **Options** to choose the hosted server (default)
+or the local development server on port 28767. The server must run this version
+for the extension origin to be accepted. The manifest contains a stable public
+key so unpacked installations have the same ID; the server allows that exact
+origin for speech/capture only. A store release with a different ID can be added
+through `VOICESITE_EXTENSION_IDS` (comma-separated 32-character Chrome IDs).
+Ordinary cross-origin website requests remain blocked. No wildcard website
+permissions or remote executable code are used. Network requests run in the
+extension worker with host permissions, following Chrome's
+[extension networking guidance](https://developer.chrome.com/docs/extensions/develop/concepts/network-requests).
+
+After editing extension source or shared `web/reading.js`, rebuild and reload the
+extension in `chrome://extensions`, then reload any page with an existing player.

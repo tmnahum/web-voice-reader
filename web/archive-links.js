@@ -5,15 +5,18 @@ export function archiveLinks(root, sourceUrl, archiveOrigin, navigate) {
     const raw = link.getAttribute('href');
     if (!raw || raw.startsWith('#')) return null;
     const previous = originals.get(link);
-    if (previous?.archived === raw) return previous.archived;
+    if (previous?.href === raw) return previous.archived;
     let url;
     try { url = new URL(raw, sourceUrl); } catch { return null; }
     if (!['http:', 'https:'].includes(url.protocol)) return null;
-    // Fragments belong to the source page, not Voicesite's snapshot selector.
-    url.hash = '';
-    const archived = `${archiveOrigin}/${url.href}`;
-    originals.set(link, {archived});
-    link.setAttribute('href', archived);
+    const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+    const external = ['youtube.com', 'youtu.be', 'tiktok.com'].some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
+    // Preserve fragments on external links; local fragments select snapshots.
+    if (!external) url.hash = '';
+    const archived = external ? null : `${archiveOrigin}/${url.href}`;
+    const href = archived || url.href;
+    originals.set(link, {href, archived});
+    link.setAttribute('href', href);
     link.setAttribute('target', '_blank');
     link.setAttribute('rel', 'noopener noreferrer');
     link.removeAttribute('download');

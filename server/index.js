@@ -1,3 +1,5 @@
+import {allowedPageRequest} from './extension-origin.js';
+import {archiveTheme} from './archive-theme.js';
 import { archiveLinks } from '../web/archive-links.js';
 import {closeCaptureBrowser} from './browser-capture.js';
 import { installVerification } from './browser-verification.js';
@@ -38,7 +40,7 @@ export function createApp({verificationManager, store = createStore(process.env.
     catch (error) { res.status(422).json({error:error.message}); }
   });
   app.post('/api/speech', async (req, res) => {
-    if (req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && ![`http://${req.headers.host}`, `https://${req.headers.host}`].includes(req.headers.origin))) return res.status(403).json({error: 'Cross-origin speech is not allowed.'});
+    if (!allowedPageRequest(req)) return res.status(403).json({error: 'Cross-origin speech is not allowed.'});
     const controller = new AbortController();
     res.on('close', () => controller.abort());
     try { res.json(await speech.generate(req.body, controller.signal)); }
@@ -54,7 +56,7 @@ export function createApp({verificationManager, store = createStore(process.env.
     requireAdmin(req, res, next);
   }, (req, res) => res.json(store.list()));
   app.post('/api/capture', async (req, res) => {
-    if (req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && ![`http://${req.headers.host}`, `https://${req.headers.host}`].includes(req.headers.origin))) return res.status(403).json({error: 'Cross-origin captures are not allowed.'});
+    if (!allowedPageRequest(req)) return res.status(403).json({error: 'Cross-origin captures are not allowed.'});
     let url;
     try { url = normalizeUrl(req.body?.url); } catch (error) { return res.status(400).json({error: error.message}); }
     const mode = req.body.mode || 'auto';
@@ -92,21 +94,11 @@ export function createApp({verificationManager, store = createStore(process.env.
     res.set('Cache-Control', 'no-store');
     const bridge = `<script nonce="${nonce}">(() => {
       const send = (type, payload) => parent.postMessage({voicesite: true, type, ...payload}, '*');
-      const themeStyle = document.createElement('style');
-      themeStyle.textContent = \`
-        :root { color-scheme: dark !important; background: #181c19 !important; }
-        body, body *:not(img):not(video):not(canvas):not(svg):not(svg *) {
-          background-color: #181c19 !important; color: #e0e5dc !important;
-          border-color: #485146 !important; box-shadow: none !important; text-shadow: none !important;
-        }
-        body a, body a * { color: #b9d891 !important; }
-        body input, body textarea, body select, body button, body pre, body code { background-color: #262d27 !important; }
-        ::selection { background: #536b39 !important; color: #fff !important; }
-      \`;
+      const setTheme = (${archiveTheme.toString()})(document);
       // Theme messages must work even when the saved page cannot initialize speech.
       addEventListener('message', event => {
         if (event.source !== parent || !event.data?.voicesite || event.data.type !== 'theme') return;
-        if (event.data.dark === true) document.head.append(themeStyle); else themeStyle.remove();
+        setTheme(event.data.dark === true);
       });
       (${archiveLinks.toString()})(document, document.baseURI, location.origin, path => send('navigate', {path}));
       let buildToken;

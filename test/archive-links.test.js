@@ -3,6 +3,36 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { archiveLinks } from '../web/archive-links.js';
 
+test('YouTube and TikTok links open externally, including dynamically changed links', async () => {
+  const dom = new JSDOM('<main></main>', {url:'https://archive.example/', runScripts:'outside-only'});
+  try {
+    const root = dom.window.document.querySelector('main');
+    const paths = [];
+    const release = dom.window.eval(`(${archiveLinks.toString()})`)(root, 'https://source.example/', 'https://archive.example', path => paths.push(path));
+    for (const url of ['https://www.youtube.com/watch?v=123#t=30', 'https://youtu.be/123', 'https://m.youtube.com/shorts/123', 'https://www.tiktok.com/@user/video/123', 'https://vm.tiktok.com/123']) {
+      const link = dom.window.document.createElement('a');
+      link.href = '/article';
+      root.append(link);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      link.href = url;
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.equal(link.href, url);
+      assert.equal(link.target, '_blank');
+      assert.equal(link.rel, 'noopener noreferrer');
+      link.addEventListener('click', event => {
+        assert.equal(event.defaultPrevented, false);
+        event.preventDefault();
+      });
+      link.dispatchEvent(new dom.window.MouseEvent('click', {bubbles:true, cancelable:true}));
+      assert.deepEqual(paths, []);
+      link.href = 'https://youtube.com.example.org/article';
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.equal(link.href, 'https://archive.example/https://youtube.com.example.org/article');
+    }
+    release();
+  } finally { dom.window.close(); }
+});
+
 test('archived links navigate locally, support new tabs, and update dynamic links', async () => {
   const dom = new JSDOM('<a href="../next?q=a%26b#snapshot=evil"><span>Next</span></a><a href="#section">Section</a><a href="mailto:a@example.com">Email</a>', {url:'https://archive.example/snapshots/1/original', runScripts:'outside-only'});
   try {

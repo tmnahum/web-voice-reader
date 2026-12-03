@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "node --watch server/index.js",
     "start": "node server/index.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "build:extension": "node scripts/build-extension.mjs"
   },
   "engines": {
     "node": ">=24"

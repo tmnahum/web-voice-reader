@@ -33,18 +33,35 @@ export function inspectRenderedPage() {
 export function serializeRenderedPage() {
   const output = document.implementation.createHTMLDocument('');
   const styles = new Map();
-  const stylePrefix = 'voicesite-' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16)).join('') + '-';
-  const styleProperties = ['display','visibility','opacity','color','background-color','font-family','font-size','font-weight','line-height','text-align','white-space','padding','margin','border','border-radius','box-sizing','width','max-width','height','min-height','overflow','position','top','right','bottom','left','flex','flex-direction','align-items','justify-content','gap','grid-template-columns'];
+  const prefix = 'vs-' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16)).join('') + '-';
+  // An earliest important layer outranks source stylesheet selectors. Preserve
+  // original inline declarations, including their higher-priority !important.
+  function freezeStyle(node, clone) {
+    const style = getComputedStyle(node);
+    const declarations = Array.from(style).filter(property => !property.startsWith('--'));
+    // Share declarations individually: elements with different widths can still
+    // share hundreds of identical font, border, and layout defaults.
+    const tokens = declarations.map(property => {
+      const css = property + ':' + style.getPropertyValue(property) + '!important';
+      if (!styles.has(css)) styles.set(css,styles.size.toString(36));
+      return styles.get(css);
+    });
+    clone.setAttribute('data-' + prefix + 'style',tokens.join(' '));
+    clone.style.setProperty('animation','none','important');
+    clone.style.setProperty('transition','none','important');
+  }
   function copy(node, inShadow = false) {
     if (node.nodeType === Node.TEXT_NODE) return output.createTextNode(node.textContent);
     if (node.nodeType !== Node.ELEMENT_NODE) return null;
     const tag = node.localName;
     if (['script','noscript','template','iframe','object','embed'].includes(tag)) return null;
     if (tag === 'slot') {
-      const fragment = output.createDocumentFragment();
-      const assigned = node.assignedNodes({flatten:true});
-      for (const child of assigned.length ? assigned : node.childNodes) {const result = copy(child,inShadow); if (result) fragment.append(result);}
-      return fragment;
+      // Keep the slot's own layout and inherited styles around assigned nodes.
+      const clone = output.createElement('span');
+      freezeStyle(node,clone);
+      const assigned = node.assignedNodes();
+      for (const child of assigned.length ? assigned : node.childNodes) {const result = copy(child,inShadow); if (result) clone.append(result);}
+      return clone;
     }
     if (inShadow && tag === 'style') return null;
     const clone = output.importNode(node,false);
@@ -55,19 +72,14 @@ export function serializeRenderedPage() {
     if (tag === 'textarea') return clone;
     if (tag === 'img' && node.currentSrc) {clone.setAttribute('src',node.currentSrc); clone.removeAttribute('srcset'); clone.setAttribute('loading','eager');}
     if (node.shadowRoot || inShadow || tag.includes('-')) {
-      const style = getComputedStyle(node);
-      const declarations = styleProperties.map(property => property + ':' + style.getPropertyValue(property) + '!important').join(';');
-      if (!styles.has(declarations)) styles.set(declarations, stylePrefix + styles.size);
-      clone.classList.add(styles.get(declarations));
-      // Computed declarations already include inline styles.
-      clone.removeAttribute('style');
+      freezeStyle(node,clone);
     }
     for (const child of (node.shadowRoot || node).childNodes) {const result = copy(child,inShadow || !!node.shadowRoot); if (result) clone.append(result);}
     return clone;
   }
   const root = copy(document.documentElement);
   const stylesheet = output.createElement('style');
-  stylesheet.textContent = [...styles].map(([declarations,name]) => '.' + name + '{' + declarations + '}').join('\n');
-  root.querySelector('head').append(stylesheet);
+  stylesheet.textContent = '@layer ' + prefix + 'snapshot {' + [...styles].map(([css,name]) => '[data-' + prefix + 'style~="' + name + '"]{' + css + '}').join('\n') + '}';
+  root.querySelector('head').prepend(stylesheet);
   return '<!doctype html>\n' + root.outerHTML;
 }

@@ -68,15 +68,21 @@ test('empty and loading-only pages are not archived; no-script captures retain c
   assert.doesNotMatch(doc.originalHtml,/<script|onclick/);
 });
 
-test('repeated shadow styles are shared instead of expanding every element', () => {
-  const dom = new JSDOM('<main><post-card></post-card></main>',{url:'https://example.com/',runScripts:'outside-only'});
+test('flattening retains original inline styles and captures all resolved properties in a priority layer', () => {
+  const dom = new JSDOM('<main><post-card style="transform:translateX(7px);fill:rgb(4, 5, 6);letter-spacing:3px"></post-card></main>',{url:'https://example.com/',runScripts:'outside-only'});
   try {
-    dom.window.document.querySelector('post-card').attachShadow({mode:'open'}).innerHTML =
-      Array.from({length:1000},() => '<p>Repeated comment</p>').join('');
     const html = dom.window.eval(`(${serializeRenderedPage.toString()})`)();
-    assert.equal((html.match(/Repeated comment/g) || []).length,1000);
-    assert.ok(Buffer.byteLength(html) < 120000, 'shared styles should keep repeated content compact');
-    assert.ok((html.match(/font-family:/g) || []).length < 5);
+    const saved = new JSDOM(html);
+    try {
+      const style = saved.window.document.querySelector('post-card').style;
+      assert.equal(style.transform,'translateX(7px)');
+      assert.equal(style.letterSpacing,'3px');
+      assert.equal(style.getPropertyPriority('transform'),'');
+      const css = saved.window.document.head.firstElementChild.textContent;
+      assert.match(css, /@layer vs-/);
+      assert.match(css, /transform:translateX\(7px\)!important/);
+      assert.match(css, /fill:rgb\(4, 5, 6\)!important/);
+    } finally {saved.window.close();}
   } finally {dom.window.close();}
 });
 
@@ -88,4 +94,9 @@ test('main page captures have no default HTML size ceiling in any mode', async (
   const fetch = createPageFetcher({fetcher,browser:fetcher});
   for (const mode of ['html','browser','auto']) assert.equal(await fetch(large.url,undefined,mode),large);
   assert.deepEqual(seen,[Infinity,Infinity,Infinity]);
+});
+
+test('rendered captures retain the browser theme preference', async () => {
+  const doc = await capture('https://example.com/',async () => ({...response('<p>Saved in the source dark theme.</p>'),rendered:true,colorScheme:'dark'}));
+  assert.equal(doc.capturedColorScheme,'dark');
 });

@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Voicesite — read this page",
+  "version": "0.1.0",
+  "description": "Read aloud on the current page and save public pages to Voicesite.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsNl42/A3p8ARxHk16FC/A4r6rzQbyeMA1NRuOxPVnrAZ4kVFzgBfgxcKgJpqvma97HpzcSCxw7YK6ZEFXlvz4f84Pq9MtLw1gP+CHKC6B779zmtZLeHlSXn+1kWla6axLU82kO/nd1K2PQhUdb8s3fhMXZ7fk+H6IyakX3aSrrel2i0wIPSP1G+0W5K9mVTiPtoQAPZa3MiHiZ7YXPoFaGCgFVDLm3MGKiRKhjGPWX7Rne8xEqaZyKNX/LT+jHe8gZ0t5vik9K2maCqdwNd78AOpkEaANbLBCGdM/hMCDffcnnxPhgSVvlO+ekG/eudVD3R6Q0Tf5XeHooNWNJG2EwIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://voicesite.remoth.net/*",
+    "http://localhost:28767/*",
+    "http://127.0.0.1:28767/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Read this page with Voicesite"
+  },
+  "options_page": "options.html"
+}

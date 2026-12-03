@@ -96,6 +96,9 @@ async function showSnapshot(id, version, preserveView = false) {
   player.reset();
   const samePage = current?.id === doc.id;
   current = doc;
+  // Keep source media queries in the same theme as the capture browser.
+  // Voicesite's optional dark overlay is separate and can still be removed.
+  $('original').style.colorScheme = ['light','dark'].includes(doc.capturedColorScheme) ? doc.capturedColorScheme : 'normal';
   $('reader-title').textContent = doc.title;
   player.setSnapshot(doc.id);
   document.title = `${doc.title} — Voicesite`;
