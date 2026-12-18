@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { createPlayer } from '../web/player.js';
 
-async function setup(t) {
+async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timings, status = 'complete'} = {}) {
   const dom = new JSDOM(`<article id="reader">Title Hello world</article><iframe id="original"></iframe>${['play', 'follow-narration', 'generate-speech', 'toast', 'read-time', 'voice', 'speed-presets', 'speed', 'slower', 'faster'].map(id => `<button id="${id}"></button>`).join('')}`);
-  const clips = [], frames = new Map();
+  if (audioContext) dom.window.AudioContext = class { constructor() { return audioContext; } };
+  const clips = [], frames = new Map(), requests = [];
+  let finishRegistration;
   let frameId = 0;
   dom.window.Element.prototype.getClientRects = () => [{}];
   dom.window.Range.prototype.getBoundingClientRect = () => ({top:300,bottom:320,width:40,height:20});
@@ -18,7 +20,10 @@ async function setup(t) {
     constructor() { clips.push(this); }
     set src(value) { this.source = value; queueMicrotask(() => this.onloadedmetadata?.()); }
     get src() { return this.source; }
-    async play() { this.paused = false; this.onplay?.(); }
+    async play() {
+      if (audioContext) throw new DOMException('User activation expired', 'NotAllowedError');
+      this.paused = false; this.onplay?.();
+    }
     pause() {
       if (this.paused) return;
       this.paused = true;
@@ -27,7 +32,7 @@ async function setup(t) {
     }
     finish() { this.ended = true; this.pause(); queueMicrotask(() => this.onended?.()); }
   }
-  const rendition = {id:'test', status:'complete', chunks:[{start:0, ready:true}, {start:1, ready:true}]};
+  const rendition = {id:'test', status, chunks:[{start:0, ready:true}, {start:1, ready:true}]};
   const globals = {
     window:dom.window, document:dom.window.document, Audio,
     NodeFilter:dom.window.NodeFilter, CSS:{highlights:new Map()},
@@ -35,9 +40,16 @@ async function setup(t) {
     requestAnimationFrame:callback => { frames.set(++frameId, callback); return frameId; },
     cancelAnimationFrame:id => frames.delete(id),
     setTimeout:() => 1, clearTimeout:() => {},
-    fetch:async url => ({ok:true, json:async () => url.includes('/chunks/')
-      ? {audio:'', duration:1, words:[{index:0, start:0, end:1}]}
-      : structuredClone(rendition)}),
+    fetch:async (url, options) => {
+      const body = JSON.parse(options.body || '{}');
+      requests.push({url, body});
+      if (seekDuringRegistration && url.endsWith('/speech-renditions') && body.playbackWord === undefined) {
+        await new Promise(resolve => { finishRegistration = resolve; });
+      }
+      return {ok:true, json:async () => url.includes('/chunks/')
+        ? {audio:'', duration:1, words:timings ?? [{index:0, start:0, end:1}]}
+        : structuredClone(rendition)};
+    },
   };
   for (const [key, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -52,22 +64,26 @@ async function setup(t) {
   const message = data => dom.window.dispatchEvent(new dom.window.MessageEvent('message', {
     source:original.contentWindow, data:{voicesite:true, token:2, ...data},
   }));
-  message({type:'images', urls:[]});
-  await flush();
-  message({type:'words', words:[{text:'Hello', sentence:0}, {text:'world', sentence:0}]});
   await flush();
   const button = dom.window.document.getElementById('play');
-  await button.onclick();
+  if (earlyPlay) button.click();
+  message({type:'words', words:[{text:'Hello', sentence:0}, {text:'world', sentence:0}]});
+  await flush();
+  if (seekDuringRegistration) {
+    message({type:'read', index:1});
+    assert.equal(requests.at(-1).body.playbackWord, 1);
+    finishRegistration();
+  } else if (!earlyPlay) await button.onclick();
   await flush();
   assert.equal(clips.length, 1);
   assert.equal(button.getAttribute('aria-label'), 'Pause reading');
-  return {player, clips, button, message, runFrame:() => { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); }, follow:dom.window.document.getElementById('follow-narration')};
+  return {player, clips, button, message, requests, frames, runFrame:() => { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); }, follow:dom.window.document.getElementById('follow-narration')};
 }
 
 async function flush() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
 
 function assertPaused(button) {
-  assert.equal(button.textContent, '▶');
+  assert.equal(button.textContent, '▶ Play');
   assert.equal(button.getAttribute('aria-label'), 'Read aloud');
 }
 
@@ -133,7 +149,6 @@ for (const paused of [false, true]) {
     assert.equal(clips[0].paused, paused);
     assert.equal(button.disabled, false);
     player.setMode('original'); runFrame(); await flush();
-    message({type:'images', token:6, urls:[]}); await flush();
     message({type:'words', token:6, words:[{text:'Hello', sentence:0}, {text:'world', sentence:0}]});
     await flush();
     assert.equal(clips.length, 1);
@@ -161,4 +176,102 @@ test('a view switch transfers the visible text anchor and preserves manual follo
   player.setMode('reader'); runFrame(); await flush();
   assert.deepEqual(scrolls.at(-1), {top:175, behavior:'instant'});
   assert.equal(follow.hidden, false);
+});
+
+test('blocked media playback uses the click-activated audio context across chunks', async t => {
+  const sources = [];
+  const ctx = {
+    currentTime:0, state:'suspended',
+    async resume() { this.state = 'running'; },
+    async close() { this.state = 'closed'; },
+    async decodeAudioData() { return {duration:1}; },
+    createBufferSource() {
+      const source = {playbackRate:{}, connect() {}, disconnect() {}, stop() {}, start(_, offset) { this.offset = offset; }};
+      sources.push(source);
+      return source;
+    },
+  };
+  const {player, button} = await setup(t, {audioContext:ctx});
+  assert.equal(sources[0].offset, 0);
+  ctx.currentTime = .25;
+  await button.onclick();
+  assertPaused(button);
+  ctx.currentTime = 2;
+  await button.onclick();
+  assert.equal(sources[1].offset, .25);
+  sources[1].onended();
+  await flush();
+  assert.equal(sources[2].offset, 0);
+  player.reset();
+  assert.equal(ctx.state, 'closed');
+});
+
+test('Play during text preparation requests generation as soon as words arrive', async t => {
+  const {requests} = await setup(t, {earlyPlay:true});
+  assert.equal(requests[0].body.playbackWord, 0);
+  assert.match(requests[1].url, /chunks\/0$/);
+});
+
+test('clicking a word starts generation while page registration is pending', async t => {
+  const {requests} = await setup(t, {seekDuringRegistration:true});
+  assert.match(requests.at(-1).url, /chunks\/1$/);
+});
+
+test('highlights follow the audio clock across jumps and gaps without repeating frames', async t => {
+  const timings = [{index:0, start:0, end:.3}, {index:1, start:.4, end:.8}];
+  const {clips, button, frames, runFrame} = await setup(t, {timings});
+  const highlights = [];
+  document.getElementById('original').contentWindow.postMessage = data => {
+    if (data.type === 'highlight') highlights.push(data.index);
+  };
+  for (const time of [.05, .1, .3, .35, .4, .75, .15, .65]) {
+    clips[0].currentTime = time;
+    runFrame();
+  }
+  assert.deepEqual(highlights, [-1, 1, 0, 1]);
+  await button.onclick();
+  await flush();
+  assert.equal(frames.size, 0);
+  clips[0].currentTime = .2;
+  await button.onclick();
+  assert.equal(frames.size, 1);
+  assert.equal(highlights.at(-1), 0);
+});
+
+test('playback failure leaves saved audio status intact', async t => {
+  const {clips, button} = await setup(t);
+  clips[0].onerror();
+  assertPaused(button);
+  const save = document.getElementById('generate-speech');
+  assert.equal(save.textContent, '✓ Audio saved');
+  assert.equal(save.disabled, true);
+  assert.match(document.getElementById('toast').textContent, /Play/);
+});
+
+test('automatic lookahead leaves full save optional, with independent progress and retry', async t => {
+  const {button, clips, requests} = await setup(t, {status:'generating'});
+  const save = document.getElementById('generate-speech');
+  assert.equal(save.textContent, 'Save full audio');
+  assert.equal(save.disabled, false);
+  assert.ok(!requests.some(r => r.url.endsWith('/generate')));
+  let attempts = 0;
+  globalThis.fetch = async url => {
+    assert.match(url, /\/generate$/);
+    attempts++;
+    return {ok:attempts > 1, json:async () => attempts === 1 ? {error:'Offline'} :
+      {id:'test', fullGeneration:true, status:'generating', ready:1, total:4, chunks:[{start:0}]}};
+  };
+  save.click();
+  save.click();
+  assert.equal(save.disabled, true);
+  await flush();
+  assert.equal(attempts, 1);
+  assert.equal(save.textContent, 'Retry full save');
+  assert.equal(save.disabled, false);
+  await save.onclick();
+  assert.equal(save.textContent, 'Saving 1/4');
+  assert.equal(save.disabled, true);
+  assert.equal(clips[0].paused, false);
+  await button.onclick();
+  assert.equal(save.textContent, 'Saving 1/4');
 });

@@ -2,6 +2,7 @@
 export function readingSurface(root, onWords, onClick, onFollowChange = () => {}) {
   let words = [], ranges = [], sentence = 0, previousBlock, lastHighlight, lastScroll = -Infinity;
   const view = root.ownerDocument.defaultView;
+  const highlightedImages = new Set();
   let following = true, activeIndex = -1, activeMode = 'word', pointerDown = false;
   function setFollowing(value) {
     if (following !== value) { following = value; onFollowChange(value); }
@@ -45,12 +46,14 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
   }
   function imageReading(node, result) {
     const alt = node.getAttribute('alt')?.trim();
-    if (!result || typeof result === 'string') return alt || result || '';
+    if (!result) return alt ? `Image: ${alt}` : 'Image';
+    if (typeof result === 'string') return alt || result || '';
     const description = alt || (result.kind === 'caption' ? `Image: ${result.text}` : '');
     const embedded = result.ocrText || (result.kind === 'ocr' ? result.text : '');
     return [description, embedded ? `Text in image: ${embedded}` : ''].filter(Boolean).join(' ');
   }
-  function build(imageText = {}) {
+  function build(imageText = Object.create(null)) {
+    highlight(-1, 'word');
     lastHighlight = null; words = []; ranges = []; sentence = 0; previousBlock = null;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
     let node;
@@ -111,11 +114,16 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     if (key === lastHighlight) return;
     lastHighlight = key;
     CSS.highlights?.delete('voicesite-reading');
-    root.querySelectorAll('.voicesite-image-reading').forEach(el => el.classList.remove('voicesite-image-reading'));
+    for (const image of highlightedImages) image.classList.remove('voicesite-image-reading');
+    highlightedImages.clear();
     if (mode === 'none' || !words[index]) return;
     const selected = mode === 'sentence' ? ranges.filter((_, i) => words[i].sentence === words[index].sentence) : [ranges[index]];
     if (typeof Highlight !== 'undefined') CSS.highlights.set('voicesite-reading', new Highlight(...selected.map(x => x.range)));
-    selected.forEach(x => x.image?.classList.add('voicesite-image-reading'));
+    for (const {image} of selected) {
+      if (!image) continue;
+      highlightedImages.add(image);
+      image.classList.add('voicesite-image-reading');
+    }
     keepInView(ranges[index].range);
   }
   function click(event) {
@@ -152,12 +160,13 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
   }};
 }
 
-export function splitReading(words, start = 0, limit = 450) {
+export function splitReading(words, start = 0, limit = 450, firstLimit = limit) {
   const chunks = [];
   for (let i = start; i < words.length;) {
     const begin = i;
+    const chunkLimit = i === start ? firstLimit : limit;
     let length = 0, boundary = -1;
-    while (i < words.length && (length + words[i].text.length + 1 <= limit || i === begin)) {
+    while (i < words.length && (length + words[i].text.length + 1 <= chunkLimit || i === begin)) {
       length += words[i].text.length + 1;
       i++;
       if (i === words.length || words[i].sentence !== words[i - 1].sentence) boundary = i;

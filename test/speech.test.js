@@ -46,7 +46,7 @@ test('reading surface includes image alt in order and skips controls and hidden 
     let words;
     const surface = readingSurface(document.querySelector('article'), value => {words = value;}, () => {});
     surface.build();
-    assert.deepEqual(words.map(w => w.text), ['Title','Hello','world.','A','green','tree','Next','sentence.']);
+    assert.deepEqual(words.map(w => w.text), ['Title','Hello','world.','Image:','A','green','tree','Image','Next','sentence.']);
     assert.equal(words[1].sentence, words[2].sentence);
     surface.highlight(3, 'word');
     assert.ok(document.querySelector('img').classList.contains('voicesite-image-reading'));
@@ -54,7 +54,7 @@ test('reading surface includes image alt in order and skips controls and hidden 
     assert.ok(!document.querySelector('img').classList.contains('voicesite-image-reading'));
     document.querySelector('article').innerHTML = '<p>Before <a href="/next">linked <em>words</em><img alt="linked image"></a> after <a>named anchor</a></p>';
     surface.build();
-    assert.deepEqual(words.filter(w => w.link).map(w => w.text), ['linked','words','linked','image']);
+    assert.deepEqual(words.filter(w => w.link).map(w => w.text), ['linked','words','Image:','linked','image']);
     assert.ok(words.filter(w => !w.link).some(w => w.text === 'anchor'));
     surface.destroy();
   } finally { for (const [key, descriptor] of original) { if (descriptor) Object.defineProperty(globalThis,key,descriptor); else delete globalThis[key]; } dom.window.close(); }

@@ -7,14 +7,45 @@ async function api(url, body) {
   if (!response.ok) throw new Error(value.error || 'Speech request failed. Please retry.');
   return value;
 }
+// Used when a browser blocks media-element play after the speech request.
+function bufferedClip(context, buffer, offset, rate, onended) {
+  let source, startedAt;
+  const time = () => Math.min(buffer.duration, offset + (source ? (context.currentTime - startedAt) * rate : 0));
+  return {
+    get currentTime() { return time(); },
+    set playbackRate(value) {
+      offset = time();
+      startedAt = context.currentTime;
+      rate = value;
+      if (source) source.playbackRate.value = rate;
+    },
+    play() {
+      if (source) return;
+      source = context.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.value = rate;
+      source.connect(context.destination);
+      source.onended = onended;
+      startedAt = context.currentTime;
+      source.start(0, offset);
+    },
+    pause() {
+      if (!source) return;
+      offset = time();
+      source.onended = null;
+      source.stop();
+      source.disconnect();
+      source = null;
+    },
+  };
+}
 export function createPlayer() {
-  let preparation = 0, preparing = false, position = null, completed = false;
+  let preparation = 0, preparing = false, waitingForWords = false, position = null, completed = false;
   let snapshot, mode = 'original', surface, words = [], index = 0, generation = 0, context = 0;
-  let running = false, paused = false, speed = 1, audio, frame, objectUrl, poll;
-  let rendition, loadingRendition, clip = 0, currentWords = [], pending = new Map();
+  let running = false, paused = false, speed = 1, audio, playbackContext, frame, objectUrl, poll;
+  let rendition, loadingRendition, clip = 0, currentWords = [];
+  let lastHighlight, saving = false, saveError, pollVersion = 0;
   let following = true, viewWords = [], toView = [], fromView = [], speechMode = mode;
-  let queuedImages = null, imageProgress = '', enrichedBuild = false, enriched = null;
-  let imageCache = Object.create(null);
   let savedAnchor = null, anchorRequest = null, anchorToken = 0;
   const send = data => $('original').contentWindow?.postMessage({voicesite:true,...data}, '*');
   function mappedAnchor(anchor) {
@@ -33,7 +64,14 @@ export function createPlayer() {
       send({type:'anchor', token});
     });
   }
-  function viewRead(at) { const mapped = fromView[at]; if (mapped >= 0) start(mapped); }
+  function viewRead(at) {
+    if (fromView[at] >= 0) return start(fromView[at]);
+    // A word exclusive to the displayed view needs that view's rendition.
+    invalidate();
+    words = viewWords; speechMode = mode;
+    fromView = toView = words.map((_, i) => i);
+    start(at);
+  }
   function restoreView() {
     const anchor = savedAnchor || (running && following ? {index, top:window.innerHeight * .4} : null);
     if (mode === 'reader') surface?.setFollowing(following);
@@ -57,18 +95,24 @@ export function createPlayer() {
   }
   $('follow-narration').onclick = () => { highlight(index); followNarration(); };
   function showError(text) {
-    $('generate-speech').textContent = 'Retry speech';
-    $('generate-speech').disabled = false;
-    $('generate-speech').title = text;
     $('toast').textContent = text; $('toast').classList.add('visible');
     setTimeout(() => $('toast').classList.remove('visible'), 4000);
   }
   function highlight(i) {
     i = i < 0 ? -1 : (toView[i] ?? -1);
+    if (i === lastHighlight) return;
+    lastHighlight = i;
     if (mode === 'reader') surface?.highlight(i, 'word');
     else $('original').contentWindow?.postMessage({voicesite:true,type:'highlight',index:i,mode:'word'}, '*');
   }
-  function button() { $('play').textContent = running && !paused ? 'Ⅱ' : '▶'; $('play').setAttribute('aria-label', running && !paused ? 'Pause reading' : 'Read aloud'); }
+  function button() {
+    const play = $('play');
+    const active = running && !paused;
+    play.textContent = active ? (audio ? 'Ⅱ Pause' : 'Pause') : '▶ Play';
+    play.setAttribute('aria-label', active ? 'Pause reading' : 'Read aloud');
+    play.title = active ? 'Pause reading' : 'Read aloud from here. Audio is generated as you listen.';
+    play.setAttribute('aria-busy', String(active && !audio));
+  }
   function renderReadTime() {
     const estimate = $('read-time');
     if (!words.length) {
@@ -79,192 +123,149 @@ export function createPlayer() {
     const progress = readingProgress(words.length, rendition?.chunks, index, position, completed);
     const label = `${formatReadingTime(progress.current)} / ${progress.estimated ? '≈' : ''}${formatReadingTime(progress.total)}`;
     if (estimate.textContent !== label) estimate.textContent = label;
-    estimate.title = progress.estimated
+    const title = progress.estimated
       ? 'Audio position / estimated total. Ungenerated chunks use 180 words per minute; earlier estimates may also affect the position.'
       : 'Audio position / total duration';
+    if (estimate.title !== title) estimate.title = title;
   }
 
   function renderSaved() {
     renderReadTime();
-    $('play').disabled = preparing && !words.length;
-    if (imageProgress) { $('generate-speech').disabled = true; $('generate-speech').textContent = imageProgress; $('generate-speech').setAttribute('aria-busy', 'true'); return; }
-    if (preparing) { $('generate-speech').disabled = true; $('generate-speech').textContent = 'Loading page text…'; $('generate-speech').setAttribute('aria-busy', 'true'); return; }
-    if (speechMode === mode && queuedImages?.length && rendition?.status === 'complete') {
-      const urls = queuedImages;
-      queuedImages = null;
-      prepareImages(urls, preparation);
-      return;
-    }
-    const state = rendition?.status;
-    $('generate-speech').disabled = !words.length || rendition?.fullGeneration && state === 'generating' || state === 'complete';
-    $('generate-speech').textContent = state === 'complete' ? '✓ Speech saved' : state === 'generating' ? `Saving ${rendition.ready}/${rendition.total}` : state === 'error' ? 'Retry generation' : rendition?.ready ? `Generate speech · ${rendition.ready}/${rendition.total}` : 'Generate speech';
-    $('generate-speech').title = state === 'complete' ? 'Saved on the server for this page version and voice' : rendition?.error || 'Generate and save the entire page in this voice';
-    $('generate-speech').setAttribute('aria-busy', String(state === 'generating'));
+    $('play').disabled = !words.length && !preparing;
+    const save = $('generate-speech');
+    const {status, fullGeneration, ready, total, error} = rendition || {};
+    const generating = Boolean(fullGeneration && status === 'generating');
+    const complete = status === 'complete';
+    const busy = preparing || saving || generating;
+    save.disabled = !words.length || busy || complete;
+    save.setAttribute('aria-busy', String(busy));
+    save.title = 'Prepare the entire page in this voice for replay on Voicesite. You can press Play anytime.';
+    if (preparing) save.textContent = 'Loading text…';
+    else if (!words.length) save.textContent = 'No readable text';
+    else if (complete) {
+      save.textContent = '✓ Audio saved';
+      save.title = 'The entire page is saved in this voice on Voicesite.';
+    } else if (saving) save.textContent = 'Starting…';
+    else if (generating) save.textContent = `Saving ${ready}/${total}`;
+    else if (saveError || status === 'error') {
+      save.textContent = 'Retry full save';
+      save.title = saveError || error || save.title;
+    } else save.textContent = 'Save full audio';
   }
   function watchSaved() {
     clearTimeout(poll);
-    if (!rendition) return;
+    const version = ++pollVersion;
+    if (!rendition || rendition.status === 'complete' || saving) return;
     const id = rendition.id, token = context;
     poll = setTimeout(async () => {
       try {
         const value = await api(`/api/speech-renditions/${id}`);
-        if (token !== context || rendition?.id !== id) return;
+        if (version !== pollVersion || token !== context || rendition?.id !== id) return;
         rendition = value; renderSaved();
-        if (value.status === 'generating' || running) watchSaved();
-      } catch { if (token === context) watchSaved(); }
+        if (value.status === 'generating') watchSaved();
+      } catch { if (version === pollVersion && token === context) watchSaved(); }
     }, 1500);
   }
-  async function ensure() {
+  async function ensure(playbackWord) {
     if (rendition) return rendition;
     if (preparing && !words.length) throw new Error('Page text is loading. Please try again shortly.');
     if (!snapshot || !words.length) throw new Error('Page is loading. Please try again shortly.');
-    if (!loadingRendition) {
+    if (!loadingRendition || playbackWord !== undefined) {
       const token = context;
-      loadingRendition = api(`/api/snapshots/${encodeURIComponent(snapshot)}/speech-renditions`, {voice:$('voice').value,view:speechMode,words}).then(value => {
+      const request = api(`/api/snapshots/${encodeURIComponent(snapshot)}/speech-renditions`, {voice:$('voice').value,view:speechMode,words,playbackWord}).then(value => {
         if (token !== context) throw new Error('Reading view changed.');
-        rendition = value; renderSaved(); watchSaved(); return value;
-      }).finally(() => { if (token === context) loadingRendition = null; });
+        if (request === loadingRendition) { rendition = value; renderSaved(); watchSaved(); }
+        return value;
+      }).finally(() => { if (request === loadingRendition) loadingRendition = null; });
+      loadingRendition = request;
     }
     return loadingRendition;
   }
   function reset() {
-    closeSpeeds(); generation++; audio?.pause(); audio = null; cancelAnimationFrame(frame); clearTimeout(poll);
+    closeSpeeds(); generation++; audio?.pause(); audio = null;
+    if (playbackContext) { playbackContext.close().catch(() => {}); playbackContext = null; }
+    cancelAnimationFrame(frame);
     if (objectUrl) URL.revokeObjectURL(objectUrl); objectUrl = null;
-    running = paused = false; pending.clear(); highlight(-1); button(); followChanged(true);
+    waitingForWords = running = paused = false; highlight(-1); button(); followChanged(true);
   }
-  function invalidate() { position = null; completed = false; context++; rendition = loadingRendition = null; clearTimeout(poll); pending.clear(); }
+  function invalidate() { saving = false; saveError = null; position = null; completed = false; context++; rendition = loadingRendition = null; clearTimeout(poll); }
   function acceptWords(value) {
     preparing = false;
+    lastHighlight = undefined;
     viewWords = value;
-    if (enrichedBuild) {
-      enrichedBuild = false;
-      if (value.length && speechMode === mode) {
-        enriched = {words:value, mode};
-        if (!running) activateEnriched();
-      }
-    }
-    if (!value.length && !words.length && queuedImages?.length) {
-      const urls = queuedImages;
-      queuedImages = null;
-      speechMode = mode;
-      prepareImages(urls, preparation);
-      return;
-    }
     if (!words.length) { words = value; speechMode = mode; }
     toView = mapReadingWords(words, value);
     fromView = mapReadingWords(value, words);
     restoreView(); renderSaved();
     const token = context;
-    if (words.length) ensure().catch(error => { if (token === context) showError(error.message); });
-  }
-  function activateEnriched() {
-    if (!enriched) return;
-    const next = enriched;
-    enriched = null;
-    index = Math.max(0, mapReadingWords(words, next.words)[index] ?? 0);
-    invalidate();
-    words = next.words;
-    speechMode = next.mode;
-    toView = mapReadingWords(words, viewWords);
-    fromView = mapReadingWords(viewWords, words);
-    const token = context;
-    ensure().then(async saved => {
-      if (token !== context || saved.status === 'complete') return;
-      const value = await api(`/api/speech-renditions/${saved.id}/generate`, {});
-      if (token === context) { rendition = value; renderSaved(); watchSaved(); }
-    }).catch(error => { if (token === context) showError(error.message); });
-  }
-  async function prepareImages(urls, token) {
-    if (token !== preparation) return;
-    const page = snapshot, imageText = Object.create(null);
-    let failed = 0, cursor = 0;
-    imageProgress = `Reading images 0/${urls.length}…`; renderSaved();
-    // Bound browser concurrency; the server serializes local inference.
-    await Promise.all(Array.from({length:2}, async () => {
-      while (cursor < urls.length && token === preparation) {
-        const url = urls[cursor++];
-        if (Object.hasOwn(imageCache, url)) { imageText[url] = imageCache[url]; continue; }
-        try {
-          const result = await api(`/api/snapshots/${encodeURIComponent(page)}/image-reading`, {url});
-          imageText[url] = result;
-          if (page === snapshot) imageCache[url] = result;
-        } catch { failed++; imageText[url] = 'Image description unavailable.'; }
-        if (token === preparation) { imageProgress = `Reading images ${Object.keys(imageText).length}/${urls.length}…`; renderSaved(); }
-      }
-    }));
-    if (token !== preparation) return;
-    imageProgress = ''; enrichedBuild = true; preparing = false;
-    if (mode === 'reader') surface?.build(imageText);
-    else $('original').contentWindow?.postMessage({voicesite:true,type:'build',imageText,token}, '*');
-    renderSaved();
-    if (failed) {
-      $('toast').textContent = `${failed} image${failed === 1 ? '' : 's'} could not be read. Text playback is available; switch views to retry.`;
-      $('toast').classList.add('visible');
-      setTimeout(() => $('toast').classList.remove('visible'), 6000);
-    }
+    if (waitingForWords) {
+      waitingForWords = false;
+      if (words.length) beginPlayback(index, generation);
+      else { reset(); showError('This page has no readable text.'); }
+    } else if (words.length) ensure().catch(error => { if (token === context) showError(error.message); });
   }
   function prepare() {
     if (!snapshot) return;
     const token = ++preparation;
-    queuedImages = null; imageProgress = ''; enrichedBuild = false; preparing = true; renderSaved();
+    preparing = true; renderSaved();
     surface?.destroy(); surface = null;
     if (mode === 'reader') {
       surface = readingSurface($('reader'), acceptWords, viewRead, followChanged);
-      queuedImages = surface.images();
       surface.build();
-    } else $('original').contentWindow?.postMessage({voicesite:true,type:'images',token}, '*');
-  }
-  function request(n) {
-    if (n >= rendition.chunks.length || pending.has(n)) return;
-    const promise = api(`/api/speech-renditions/${rendition.id}/chunks/${n}`, {});
-    promise.catch(() => {}); pending.set(n,promise);
+    } else $('original').contentWindow?.postMessage({voicesite:true,type:'build',token}, '*');
   }
   function tick() {
-    if (!audio || !running) return;
-    const word = currentWords.find(w => audio.currentTime >= w.start && audio.currentTime < w.end);
-    if (word) { index = rendition.chunks[clip].start + word.index; highlight(index); }
-    else if (!paused) highlight(-1);
-    position = {chunk:clip, time:audio.currentTime};
-    renderReadTime();
+    cancelAnimationFrame(frame);
+    if (!audio || !running || paused) return;
+    // Sample the media clock once. A seek or a slow frame may skip several words.
+    const time = audio.currentTime;
+    let low = 0, high = currentWords.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (currentWords[mid].start <= time) low = mid + 1;
+      else high = mid;
+    }
+    const word = currentWords[low - 1];
+    if (word && time < word.end) {
+      index = rendition.chunks[clip].start + word.index;
+      highlight(index);
+    } else highlight(-1);
+    const updateTime = !position || position.chunk !== clip || Math.abs(position.time - time) >= .1;
+    if (updateTime) {
+      position = {chunk:clip, time};
+      renderReadTime();
+    }
     frame = requestAnimationFrame(tick);
   }
-  async function playChunk(n, token, seekIndex) {
+  async function playChunk(n, token, seekIndex, prioritize = true) {
     if (token !== generation) return;
-    if (n >= rendition.chunks.length) { reset(); activateEnriched(); completed = true; index = 0; renderSaved(); watchSaved(); return; }
+    if (n >= rendition.chunks.length) { reset(); completed = true; index = 0; renderSaved(); watchSaved(); return; }
     audio?.pause(); audio = null;
+    button();
     clip = n;
     if (seekIndex === undefined) position = {chunk:n, time:0};
     renderReadTime();
     try {
-      {
-        if (!rendition.chunks[n].ready) {
-          $('generate-speech').textContent = `Saving ${rendition.ready}/${rendition.total}`;
-          $('generate-speech').setAttribute('aria-busy','true');
-        }
-        const value = await api(`/api/speech-renditions/${rendition.id}/prioritize`, {index:n});
-        if (token !== generation) return;
-        rendition = value; renderSaved(); watchSaved();
-      }
-      request(n); request(n + 1); request(n + 2);
-      const result = await pending.get(n);
+      const result = await api(`/api/speech-renditions/${rendition.id}/chunks/${n}`, {playback:prioritize});
       if (token !== generation) return;
-      pending.delete(n); rendition.chunks[n].ready = true;
+      rendition.chunks[n].ready = true;
       if (Number.isFinite(result.duration)) rendition.chunks[n].duration = result.duration;
       audio?.pause();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       const bytes = Uint8Array.from(atob(result.audio), c => c.charCodeAt(0));
-      objectUrl = URL.createObjectURL(new Blob([addLinkEcho(bytes, result.words, words, rendition.chunks[n].start)], {type:'audio/wav'}));
+      const wav = new Blob([addLinkEcho(bytes, result.words, words, rendition.chunks[n].start)], {type:'audio/wav'});
+      objectUrl = URL.createObjectURL(wav);
       const nextAudio = new Audio(); audio = nextAudio; currentWords = result.words;
       const syncPlayback = () => {
         // End-of-clip pauses must not prevent the next chunk from playing.
         if (token !== generation || audio !== nextAudio || nextAudio.ended) return;
         paused = nextAudio.paused;
-        button();
+        button(); tick();
       };
-      nextAudio.onplay = syncPlayback;
-      nextAudio.onpause = syncPlayback;
       await new Promise((resolve,reject) => { nextAudio.onloadedmetadata = resolve; nextAudio.onerror = () => reject(new Error('Saved audio could not load. Please retry.')); nextAudio.src = objectUrl; });
       if (token !== generation) return;
+      nextAudio.onplay = syncPlayback;
+      nextAudio.onpause = syncPlayback;
       rendition.chunks[n].duration = audio.duration;
       audio.playbackRate = speed;
       if (seekIndex !== undefined) {
@@ -272,14 +273,31 @@ export function createPlayer() {
         const timing = result.words.find(w => w.index >= local);
         if (timing) audio.currentTime = timing.start;
       }
-      audio.onended = () => { cancelAnimationFrame(frame); playChunk(n + 1,token); };
-      audio.onerror = () => { if (token === generation) { reset(); showError('Audio could not play. Press Read to retry.'); } };
+      audio.onended = () => {
+        if (token !== generation || clip !== n) return;
+        cancelAnimationFrame(frame);
+        playChunk(n + 1,token);
+      };
+      audio.onerror = () => { if (token === generation) { reset(); showError('Audio could not play. Press Play to retry.'); } };
       if (!paused) {
         try { await audio.play(); }
-        catch { if (token !== generation) return; paused = true; button(); showError('Press Read to play saved audio'); }
+        catch (error) {
+          if (token !== generation) return;
+          if (error.name === 'NotAllowedError' && playbackContext?.state === 'running') {
+            // Keep pause/resume clicks as intent while the buffer is decoding.
+            audio = null;
+            const ctx = playbackContext;
+            const buffer = await ctx.decodeAudioData(await wav.arrayBuffer());
+            if (token !== generation) return;
+            audio = bufferedClip(ctx, buffer, nextAudio.currentTime, speed, nextAudio.onended);
+            if (!paused) await audio.play();
+          } else {
+            paused = true; button(); showError('Press Play to play saved audio');
+          }
+        }
       }
       if (token !== generation) return;
-      cancelAnimationFrame(frame); tick(); watchSaved();
+      button(); tick(); watchSaved();
     } catch (error) {
       if (token !== generation) return;
       reset(); showError(error.message || 'Speech failed. Please retry.');
@@ -287,37 +305,59 @@ export function createPlayer() {
   }
   async function start(at = 0) {
     reset();
+    // Firefox can require a fresh gesture after slow speech generation.
+    // Unlock Web Audio while the initiating click is still active.
+    if (window.AudioContext) {
+      try {
+        playbackContext = new window.AudioContext();
+        playbackContext.resume().catch(() => {});
+      } catch { /* Native media playback remains available. */ }
+    }
     completed = false; position = null; index = at; running = true; button(); followNarration(); highlight(at); renderReadTime();
-    const token = generation;
+    if (!words.length && preparing) { waitingForWords = true; return; }
+    await beginPlayback(at, generation);
+  }
+  async function beginPlayback(at, token) {
     try {
-      await ensure();
+      const registered = !!rendition;
+      if (!registered) await ensure(at);
       if (token !== generation) return;
       let n = rendition.chunks.findIndex((c,i,all) => c.start <= at && (!all[i + 1] || all[i + 1].start > at));
       if (n < 0) n = 0;
-      await playChunk(n,token,at);
+      await playChunk(n,token,at,registered);
     } catch (error) { if (token === generation) { reset(); showError(error.message); } }
   }
   $('play').onclick = async () => {
     if (!running) { start(index); return; }
     paused = !paused; button();
-    if (paused) { audio?.pause(); }
-    else if (audio?.src) { try { await audio.play(); } catch { paused = true; button(); showError('Press Read to resume audio.'); } }
+    const token = generation;
+    if (paused) { audio?.pause(); cancelAnimationFrame(frame); }
+    else if (audio) {
+      try { await audio.play(); if (token === generation) tick(); }
+      catch { if (token === generation) { paused = true; button(); showError('Press Play to resume audio.'); } }
+    }
   };
   $('generate-speech').onclick = async () => {
     const token = context;
-    $('generate-speech').disabled = true;
+    if (saving) return;
+    saving = true; saveError = null;
+    pollVersion++; clearTimeout(poll);
+    renderSaved();
     try {
       const saved = await ensure();
       if (token !== context) return;
       const value = await api(`/api/speech-renditions/${saved.id}/generate`, {});
       if (token !== context) return;
-      rendition = value; renderSaved(); watchSaved();
-    } catch (error) { if (token === context) { renderSaved(); showError(error.message); } }
+      rendition = value;
+    } catch (error) {
+      if (token === context) { saveError = error.message; showError(error.message); }
+    } finally {
+      if (token === context) { saving = false; renderSaved(); watchSaved(); }
+    }
   };
   $('voice').onchange = () => {
     const resume = running && !paused;
     reset(); invalidate();
-    if (imageProgress || enrichedBuild) prepare();
     renderSaved();
     if (resume) start(index); else { const token = context; ensure().catch(error => { if (token === context) showError(error.message); }); }
   };
@@ -351,19 +391,15 @@ export function createPlayer() {
     if (event.data.type === 'anchor' && event.data.token === anchorToken) anchorRequest?.(event.data.anchor);
     if (event.data.type === 'follow' && typeof event.data.enabled === 'boolean') followChanged(event.data.enabled);
     if (event.data.type === 'ready') prepare();
-    if (event.data.type === 'images' && event.data.token === preparation && Array.isArray(event.data.urls)) {
-      queuedImages = [...new Set(event.data.urls.filter(url => typeof url === 'string'))];
-      send({type:'build', token:preparation});
-    }
     if (event.data.type === 'words' && event.data.token === preparation && Array.isArray(event.data.words)) acceptWords(event.data.words.filter(w => typeof w.text === 'string' && Number.isInteger(w.sentence)));
     if (event.data.type === 'read' && Number.isInteger(event.data.index) && viewWords[event.data.index]) viewRead(event.data.index);
   });
   $('original').addEventListener('load', () => { if (mode === 'original') prepare(); });
   return {reset, capturePosition, setSnapshot(id) {
-    preparation++; queuedImages = null; enrichedBuild = false; imageProgress = ''; preparing = false; snapshot = id; enriched = null; words = []; viewWords = []; toView = []; fromView = [];
-    savedAnchor = null; imageCache = Object.create(null); index = 0; surface?.destroy(); surface = null; invalidate();
+    preparation++; preparing = false; snapshot = id; words = []; viewWords = []; toView = []; fromView = [];
+    savedAnchor = null; index = 0; surface?.destroy(); surface = null; invalidate();
   }, setMode(next) {
-    preparation++; queuedImages = null; enrichedBuild = false; imageProgress = ''; preparing = false; mode = next;
+    preparation++; preparing = !!snapshot; mode = next;
     surface?.destroy(); surface = null;
     viewWords = []; toView = []; fromView = [];
     renderSaved(); requestAnimationFrame(prepare);

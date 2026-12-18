@@ -78,7 +78,8 @@ test('click-to-read advertises saving, promotes the clicked chunk and its succes
   try {
     const job=manager.ensure('snapshot',input);
     const last=job.total-1;
-    const state=manager.prioritize(job.id,last);
+    const state=manager.ensure('snapshot',{...input,playbackWord:words.length-1});
+    assert.ok(calls[0].input.text.endsWith(words.at(-1).text));
     assert.equal(state.status,'generating');
     assert.equal(state.fullGeneration,false);
     assert.equal(calls.length,1);

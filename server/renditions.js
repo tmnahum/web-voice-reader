@@ -74,23 +74,29 @@ export function createRenditions({speech, directory = process.env.SPEECH_DIR || 
   // Resume explicitly requested full-page work after a server restart.
   queueMicrotask(pump);
   return {
-    ensure(snapshot, {voice, view, words}) {
+    ensure(snapshot, {voice, view, words, playbackWord}) {
       if (!voices.includes(voice) || !['reader','original'].includes(view) || !Array.isArray(words) || !words.length || words.length > 100000 || words.some(w => typeof w?.text !== 'string' || !w.text.trim() || /\s/u.test(w.text) || w.text.length > 600 || !Number.isInteger(w.sentence))) throw new Error('Invalid page text or voice.');
+      if (playbackWord !== undefined && (!Number.isInteger(playbackWord) || playbackWord < 0 || playbackWord >= words.length)) throw new Error('Invalid playback word.');
       words = words.map(({text,sentence}) => ({text,sentence}));
       const id = hash({version:1,snapshot,voice,view,words});
       if (!existsSync(manifestPath(id))) {
-        const chunks = splitReading(words).map(c => ({...c,key:hash({version:1,voice,text:c.text})}));
+        const chunks = splitReading(words, 0, 450, 100).map(c => ({...c,key:hash({version:1,voice,text:c.text})}));
         const job = {id,snapshot,voice,view,chunks,generateAll:false};
         save(manifestPath(id),job); jobs.set(id,job);
       }
-      return describe(get(id));
+      const job = get(id);
+      if (playbackWord !== undefined) {
+        const index = job.chunks.findLastIndex(chunk => chunk.start <= playbackWord);
+        this.prioritize(id, index, false);
+      }
+      return describe(job);
     },
     status(id) { return describe(get(id)); },
     generate(id) {
       const job = get(id); job.generateAll = true; delete job.error;
       save(manifestPath(id),job); void pump(); return describe(job);
     },
-    prioritize(id, index) {
+    prioritize(id, index, includeStatus = true) {
       const job = get(id);
       if (!Number.isInteger(index) || !job.chunks[index]) throw new Error('Speech chunk not found.');
       delete job.error;
@@ -98,9 +104,10 @@ export function createRenditions({speech, directory = process.env.SPEECH_DIR || 
       // Latest seek wins over stale lookahead and background work. A running
       // inference finishes normally; the selected chunk runs next.
       for (let n = index; n < Math.min(index + 3, job.chunks.length); n++) {
+        if (existsSync(clipPath(job.chunks[n].key))) continue;
         void chunk(id,n,batch + 3 - (n - index)).catch(error => { job.error = error.message; });
       }
-      return describe(job);
+      if (includeStatus) return describe(job);
     },
     chunk,
     close() { closed = true; },
@@ -130,7 +137,11 @@ export function installRenditions(app, store, renditions) {
     catch (error) { res.status(404).json({error:error.message}); }
   });
   app.post('/api/speech-renditions/:id/chunks/:index', sameOrigin, async (req,res) => {
-    try { res.json(await renditions.chunk(req.params.id, Number(req.params.index))); }
+    try {
+      const index = Number(req.params.index);
+      if (req.body?.playback === true) renditions.prioritize(req.params.id, index, false);
+      res.json(await renditions.chunk(req.params.id, index));
+    }
     catch (error) { res.status(422).json({error:error.message}); }
   });
 }

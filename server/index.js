@@ -7,7 +7,6 @@ import { captureDiagnostics } from './diagnostics.js';
 import { installEffects } from './effects.js';
 import { loadFavicons } from './favicons.js';
 import express from 'express';
-import { createImageReading } from './image-reading.js';
 import { createRenditions, installRenditions } from './renditions.js';
 import { createSpeech } from './speech.js';
 import { readingSurface } from '../web/reading.js';
@@ -22,7 +21,7 @@ import { normalizeUrl } from './fetch.js';
 import { createStore } from './store.js';
 import { installAdmin } from './admin.js';
 
-export function createApp({verificationManager, store = createStore(process.env.ARCHIVE_DB || 'data/archive.sqlite3'), capturePage = capture, faviconLoader = loadFavicons, adminPassword = process.env.ADMIN_PASSWORD, speech = createSpeech(), speechDirectory, resumeSpeech = false, imageReading = createImageReading()} = {}) {
+export function createApp({verificationManager, store = createStore(process.env.ARCHIVE_DB || 'data/archive.sqlite3'), capturePage = capture, faviconLoader = loadFavicons, adminPassword = process.env.ADMIN_PASSWORD, speech = createSpeech(), speechDirectory, resumeSpeech = false, imageReading} = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.use('/api/snapshots/:id/speech-renditions', express.json({limit: '8mb'}));
@@ -34,6 +33,7 @@ export function createApp({verificationManager, store = createStore(process.env.
   installRenditions(app, store, renditions);
   const active = new Map();
   app.post('/api/snapshots/:id/image-reading', async (req, res) => {
+    if (!imageReading) return res.status(503).json({error:'Image reading is turned off.'});
     if (req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && ![`http://${req.headers.host}`, `https://${req.headers.host}`].includes(req.headers.origin))) return res.status(403).json({error:'Cross-origin image analysis is not allowed.'});
     if (!store.get(req.params.id)) return res.status(404).json({error:'Snapshot not found.'});
     try { res.json(await imageReading.read(req.params.id, req.body?.url)); }
