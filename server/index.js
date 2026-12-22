@@ -118,7 +118,11 @@ export function createApp({verificationManager, store = createStore(process.env.
   });
   const web = fileURLToPath(new URL('../web/', import.meta.url));
   // Content-addressed URLs prevent a CDN from mixing an old app bundle with new HTML.
-  const assets = ['app.js', 'archive-links.js', 'style.css', 'reading.js', 'player.js', 'link-audio.js', 'favicon.js', 'favicon.png', 'favicon.svg', 'verification.js'].map(name => ({name, body: readFileSync(resolve(web, name))}));
+  const assets = [
+    'app.js', 'archive-links.js', 'style.css', 'verification.js',
+    'player.js', 'playback.js', 'rendition.js', 'reading.js', 'link-audio.js',
+    'favicon.js', 'favicon.png', 'favicon.svg',
+  ].map(name => ({name, body: readFileSync(resolve(web, name))}));
   const revision = createHash('sha256').update(Buffer.concat(assets.map(a => a.body))).digest('hex').slice(0, 16);
   let shell = readFileSync(resolve(web, 'index.html'), 'utf8');
   for (const asset of assets) {

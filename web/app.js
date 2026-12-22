@@ -93,7 +93,6 @@ async function showSnapshot(id, version, preserveView = false) {
   const doc = await api(`/api/snapshots/${encodeURIComponent(id)}`);
   const versions = await api(`/api/snapshots?url=${encodeURIComponent(doc.url)}`);
   if (version !== routeVersion) return;
-  player.reset();
   const samePage = current?.id === doc.id;
   current = doc;
   // Keep source media queries in the same theme as the capture browser.

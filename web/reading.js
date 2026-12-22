@@ -177,6 +177,18 @@ export function splitReading(words, start = 0, limit = 450, firstLimit = limit) 
   return chunks;
 }
 
+// Timings are sorted by start time. A seek or slow frame may skip many words.
+export function wordAtTime(timings, time) {
+  let low = 0, high = timings.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (timings[mid].start <= time) low = mid + 1;
+    else high = mid;
+  }
+  const word = timings[low - 1];
+  return word && time < word.end ? word : null;
+}
+
 // Audio timeline seconds: playback rate changes how fast this clock advances.
 export function readingProgress(wordCount, chunks, index = 0, position = null, completed = false) {
   const parts = chunks?.length ? chunks : [{start:0}];

@@ -45,6 +45,8 @@ The setup downloads [BLIP base](https://huggingface.co/Salesforce/blip-image-cap
 
 Text and existing alt text are available for playback immediately. OCR classification uses text density and confidence to choose between text alone and a caption with text; complex columns, small lettering, and non-English text can be misread. OCR text is capped at 19,500 characters with an audible omission notice. Captions are generated descriptions and may be inaccurate.
 
+### Playback and saved audio
+
 Text is grouped at sentence and block boundaries, targeting at most 450 characters per chunk. Long sentences split at word boundaries. Chunks always start from the same page-wide boundaries: clicking a word seeks to its Kokoro timestamp within its existing chunk instead of splitting and regenerating text from that word. Playback generates missing chunks as needed and queues two ahead. A word click prioritizes that chunk and the next two over earlier background chunks and stale lookahead. The latest click takes priority; any inference already running finishes before the prioritized work starts. Newly prepared pages target 100 characters in the opening part so playback can begin sooner.
 
 **Save full audio** prepares the entire narration in the selected voice for replay on Voicesite. It shows the number of parts saved, then **Audio saved**. You can play or pause while it works. This server job continues after you pause or close the browser; interrupted jobs resume when the server starts. A failed job can be retried without losing completed clips. Each voice has its own audio. Playback speed is applied in the browser and does not regenerate anything.
@@ -56,6 +58,18 @@ Saved rendition manifests and audio/timing clips live in `data/speech` (`SPEECH_
 Configure `KOKORO_PYTHON` with a Python environment containing Kokoro, torch, numpy, soundfile, espeakng-loader and phonemizer; set `KOKORO_MODELS` to the local model directory containing `config.json`, `kokoro-v1_0.pth`, and the four voice `.pt` files under `voices/`. The server loads `.env` at startup. `POST /api/speech` accepts `{ "text": "…", "voice": "af_bella" }` (600-character maximum) and returns WAV audio as base64 plus Kokoro word timestamps. Timings are mapped to source words; unmatched tokens are left unhighlighted rather than assigned invented timing.
 
 Original-view reading uses an injected message bridge inside the opaque-origin sandbox; the parent never accesses the frame DOM. The bridge indexes visible text on load or view selection. Source scripts that later replace content may invalidate those ranges; toggling views rebuilds them. Highlighting uses the browser CSS Custom Highlight API. The curated voices are English voices.
+
+### Working on narration
+
+- `web/player.js` connects the controls, word highlighting and view switching. The visible words can differ from the words being spoken. Switching views remaps the highlight and keeps the same audio playing.
+- `web/playback.js` manages browser audio from a Play or seek gesture through the last clip. Pausing keeps the session alive, including while the next clip loads. A seek creates a new session.
+- `web/rendition.js` registers a page, text sequence and voice, fetches clips, and tracks full saves. Changing voice or page retires the old requests. The server continues any requested full save.
+- `web/reading.js` contains word mapping and timing helpers. Keep `readingSurface` self-contained because `server/index.js` also embeds it in archived pages.
+- `server/renditions.js` owns saved clips and generation priority. `server/speech.js` runs the speech worker.
+
+When adding browser modules, include them in the versioned asset list in `server/index.js`. Run `node --test test/player.test.js test/archive.test.js` to check playback and the published imports.
+
+### Snapshot and capture APIs
 
 `GET /api/snapshots/:id` returns article HTML, plain article text, and whole-page `blocks`. Each block includes text, tag type, and an ID that maps to `data-read-id` on the archived original element. Speech reads the rendered DOM, including image alt text, rather than using these static block references.
 

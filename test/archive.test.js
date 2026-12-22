@@ -101,10 +101,19 @@ test('API captures, reuses snapshots, creates new versions, and replays safely',
     const shell = await shellResponse.text();
     const assets = [...shell.matchAll(/(?:src|href)="(\/assets\/[a-f0-9]+\/[^"]+)"/g)].map(m => m[1]);
     assert.equal(assets.length, 4);
-    for (const asset of assets) {
+    // Relative imports must be published under the same revision as the shell.
+    const pending = new Set(assets);
+    for (const asset of pending) {
       const response = await fetch(origin + asset);
-      assert.equal(response.status, 200);
+      assert.equal(response.status, 200, asset);
       assert.match(response.headers.get('cache-control'), /immutable/);
+      if (asset.endsWith('.js')) {
+        const js = await response.text();
+        for (const [, path] of js.matchAll(/from ['"](\.\/[^'"]+\.js)['"]/g)) {
+          pending.add(new URL(path, response.url).pathname);
+        }
+        continue;
+      }
       assert.ok((await response.arrayBuffer()).byteLength > 100);
     }
     assert.equal((await fetch(origin + '/assets/obsolete/app.js')).status,404);

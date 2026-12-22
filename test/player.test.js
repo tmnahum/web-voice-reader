@@ -9,6 +9,7 @@ async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timing
   const clips = [], frames = new Map(), requests = [];
   let finishRegistration;
   let frameId = 0;
+  const timers = new Set();
   dom.window.Element.prototype.getClientRects = () => [{}];
   dom.window.Range.prototype.getBoundingClientRect = () => ({top:300,bottom:320,width:40,height:20});
   dom.window.scrollBy = () => {};
@@ -39,7 +40,8 @@ async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timing
     getComputedStyle:dom.window.getComputedStyle.bind(dom.window),
     requestAnimationFrame:callback => { frames.set(++frameId, callback); return frameId; },
     cancelAnimationFrame:id => frames.delete(id),
-    setTimeout:() => 1, clearTimeout:() => {},
+    setTimeout:callback => { timers.add(callback); return callback; },
+    clearTimeout:callback => timers.delete(callback),
     fetch:async (url, options) => {
       const body = JSON.parse(options.body || '{}');
       requests.push({url, body});
@@ -77,7 +79,20 @@ async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timing
   await flush();
   assert.equal(clips.length, 1);
   assert.equal(button.getAttribute('aria-label'), 'Pause reading');
-  return {player, clips, button, message, requests, frames, runFrame:() => { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); }, follow:dom.window.document.getElementById('follow-narration')};
+  return {
+    player, clips, button, message, requests, frames, timers,
+    follow:dom.window.document.getElementById('follow-narration'),
+    runFrame() {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      callbacks.forEach(callback => callback());
+    },
+    runTimer() {
+      const [callback] = timers;
+      timers.delete(callback);
+      return callback();
+    },
+  };
 }
 
 async function flush() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
@@ -241,6 +256,7 @@ test('highlights follow the audio clock across jumps and gaps without repeating 
 test('playback failure leaves saved audio status intact', async t => {
   const {clips, button} = await setup(t);
   clips[0].onerror();
+  await flush();
   assertPaused(button);
   const save = document.getElementById('generate-speech');
   assert.equal(save.textContent, '✓ Audio saved');
@@ -274,4 +290,80 @@ test('automatic lookahead leaves full save optional, with independent progress a
   assert.equal(clips[0].paused, false);
   await button.onclick();
   assert.equal(save.textContent, 'Saving 1/4');
+});
+
+test('a delayed full save cannot replace the new voice or restart playback', async t => {
+  const {clips, button} = await setup(t, {status:'idle'});
+  const save = document.getElementById('generate-speech');
+  const voice = document.getElementById('voice');
+  const pending = Promise.withResolvers();
+  const request = globalThis.fetch;
+  globalThis.fetch = (url, options) => url.endsWith('/generate') ? pending.promise : request(url, options);
+
+  save.click();
+  await flush();
+  voice.value = 'am_eric';
+  voice.onchange();
+  await flush();
+  pending.resolve({ok:true, json:async () => ({id:'old', status:'complete'})});
+  await flush();
+  assert.equal(save.textContent, 'Save full audio');
+  assert.equal(clips.length, 2);
+  assert.equal(clips[0].paused, true);
+  assert.equal(clips[1].paused, false);
+  assert.equal(button.getAttribute('aria-label'), 'Pause reading');
+});
+
+test('leaving a page while the next clip loads retires its playback', async t => {
+  const {clips, player, frames, button} = await setup(t);
+  const pending = Promise.withResolvers();
+  globalThis.fetch = () => pending.promise;
+  clips[0].finish();
+  await flush();
+  player.setSnapshot('another-page');
+  pending.resolve({ok:true, json:async () => ({audio:'', words:[], duration:1})});
+  await flush();
+  assertPaused(button);
+  assert.equal(clips.length, 1);
+  assert.equal(frames.size, 0);
+});
+
+test('pause during a slow clip request is honored when the clip arrives', async t => {
+  const {clips, button, frames} = await setup(t);
+  const pending = Promise.withResolvers();
+  globalThis.fetch = () => pending.promise;
+  clips[0].finish();
+  await flush();
+  await button.onclick();
+  pending.resolve({ok:true, json:async () => ({audio:'', words:[], duration:1})});
+  await flush();
+  assertPaused(button);
+  assert.equal(clips[1].paused, true);
+  assert.equal(frames.size, 0);
+  await button.onclick();
+  assert.equal(clips[1].paused, false);
+});
+
+test('late polling cannot undo a save and polling stops at completion', async t => {
+  const {runTimer, timers} = await setup(t, {status:'idle'});
+  const save = document.getElementById('generate-speech');
+  const stale = Promise.withResolvers();
+  const response = status => ({
+    ok:true,
+    json:async () => ({
+      id:'test', status, fullGeneration:true, ready:1, total:2, chunks:[{start:0}, {start:1}],
+    }),
+  });
+
+  globalThis.fetch = () => stale.promise;
+  const oldPoll = runTimer();
+  globalThis.fetch = async url => response(url.endsWith('/generate') ? 'generating' : 'complete');
+  await save.onclick();
+  stale.resolve(response('idle'));
+  await oldPoll;
+  assert.equal(save.textContent, 'Saving 1/2');
+  assert.equal(timers.size, 1);
+  await runTimer();
+  assert.equal(save.textContent, '✓ Audio saved');
+  assert.equal(timers.size, 0);
 });
