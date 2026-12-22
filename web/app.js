@@ -147,7 +147,7 @@ function mountReader() {
   const article = template.content;
   // Old snapshots predate stricter reader extraction. Keep their identifiers,
   // styling and controls from interfering with the surrounding application.
-  if (!(current.captureVersion >= 6)) {
+  if (!((current.readerVersion ?? current.captureVersion) >= 6)) {
     article.querySelectorAll('script,style,base,meta,link,form,iframe,object,embed,svg,math,template,dialog,button,textarea,select,input').forEach(el => el.remove());
     for (const el of article.querySelectorAll('*')) {
       for (const name of el.getAttributeNames()) {
@@ -163,7 +163,7 @@ function mountReader() {
     image.referrerPolicy = 'no-referrer';
   }
   $('reader-content').replaceChildren(article);
-  releaseArchiveLinks = archiveLinks($('reader-content'),current.finalUrl,location.origin,navigate);
+  releaseArchiveLinks = archiveLinks($('reader-content'),current.finalUrl,location.origin,navigate,() => player.stopFollowing?.());
 }
 
 function setMode(next) {

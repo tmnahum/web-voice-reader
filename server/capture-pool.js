@@ -62,6 +62,9 @@ export function createCaptureProcessor({fetcher, browser, idleMs = 60_000, timeo
   }
   const fetchPage = createPageFetcher({fetcher, browser, inspect:(response,signal) => processPage({type:'inspect', response},signal)});
   return {
+    reader({url,finalUrl,originalHtml},signal) {
+      return processPage({type:'reader',doc:{url,finalUrl,originalHtml}},signal);
+    },
     icons({url,finalUrl,originalHtml},signal) {
       return processPage({type:'icons',doc:{url,finalUrl,originalHtml}},signal);
     },

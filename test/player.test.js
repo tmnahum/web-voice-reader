@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { createPlayer } from '../web/player.js';
 
-async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, seekDuringRegistration, timings, chunks, status = 'complete'} = {}) {
+async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, seekDuringRegistration, timings, chunks, sourceWords, status = 'complete'} = {}) {
   const dom = new JSDOM(readFileSync(new URL('../web/index.html',import.meta.url),'utf8'));
   const template = dom.window.document.getElementById('original-frame');
   template.replaceWith(template.content);
@@ -80,7 +80,7 @@ async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, se
   await flush();
   const button = dom.window.document.getElementById('play');
   if (earlyPlay) button.click();
-  message({type:'words', words:[{text:'Hello', sentence:0}, {text:'world', sentence:0}]});
+  message({type:'words', words:sourceWords ?? [{text:'Hello', sentence:0}, {text:'world', sentence:0}]});
   await flush();
   if (seekDuringRegistration) {
     message({type:'read', index:1});
@@ -96,7 +96,7 @@ async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, se
     runFrame() {
       const callbacks = [...frames.values()];
       frames.clear();
-      callbacks.forEach(callback => callback());
+      callbacks.forEach(callback => callback(dom.window.performance.now()));
     },
     runTimer() {
       const [callback] = timers;
@@ -244,6 +244,35 @@ test('follow button reflects manual scrolling and resumes following in archived 
   message({type:'follow', enabled:false});
   player.reset();
   assert.equal(follow.hidden, true);
+});
+
+test('Follow narration catches up to the audio clock and restores just one highlight loop', async t => {
+  const timings = [{index:0,start:0,end:.5},{index:1,start:.5,end:1}];
+  const {clips,button,frames,follow,message,requests,runFrame} = await setup(t,{timings,chunks:[{start:0,ready:true}]});
+  const highlights = [];
+  document.getElementById('original').contentWindow.postMessage = data => {
+    if (data.type === 'highlight') highlights.push(data.index);
+  };
+  const before = requests.length;
+  frames.clear();
+  clips[0].currentTime = .75;
+  message({type:'follow',enabled:false});
+  follow.click();
+  assert.deepEqual(highlights,[1]);
+  assert.equal(frames.size,1);
+  runFrame();
+  assert.deepEqual(highlights,[1]);
+  assert.equal(frames.size,1);
+  await button.onclick();
+  await flush();
+  message({type:'follow',enabled:false});
+  follow.click();
+  assert.deepEqual(highlights,[1,1]);
+  assertPaused(button);
+  assert.equal(frames.size,0);
+  assert.equal(clips.length,1);
+  assert.equal(clips[0].currentTime,.75);
+  assert.equal(requests.length,before);
 });
 
 for (const paused of [false, true]) {
@@ -556,7 +585,7 @@ test('temporary speech overload respects retry and leaving cancels a pending ret
 });
 
 test('paused seeking changes position without starting a clip and active seeking resumes immediately',async t => {
-  const {button,clips} = await setup(t);
+  const {button,clips,follow,message} = await setup(t);
   const seek = document.getElementById('seek');
   const move = fraction => {
     seek.value = Number(seek.max)*fraction;
@@ -564,8 +593,12 @@ test('paused seeking changes position without starting a clip and active seeking
     seek.onchange();
   };
   await button.onclick();
+  message({type:'follow',enabled:false});
   move(.5);
   await flush();
+  assert.equal(follow.hidden,false);
+  follow.click();
+  assert.equal(follow.hidden,true);
   assertPaused(button);
   assert.equal(clips.length,1);
   button.click();
@@ -576,4 +609,62 @@ test('paused seeking changes position without starting a clip and active seeking
   assert.equal(clips[1].paused,true);
   assert.ok(!clips[2].paused);
   assert.ok(Math.abs(clips[2].currentTime - 1/3) < .01);
+});
+
+test('footnote preference keeps the same article word, skips a note in progress and respects pause',async t => {
+  const sourceWords = ['Claim.','Footnote:','Explanation.','Continue.','Final.'].map((text,i) =>
+    ({text,sentence:i,footnote:i === 1 || i === 2}));
+  const timings = sourceWords.map((_,index) => ({index,start:index/5,end:(index+1)/5}));
+  const progress = [];
+  const {clips,button,message,requests,runFrame,follow} = await setup(t,{
+    sourceWords,timings,chunks:[{start:0,ready:true}],saveProgress:(id,point) => progress.push(point),
+  });
+  const toggle = document.getElementById('read-footnotes');
+  const lastRegistration = () => requests.findLast(r => r.url.endsWith('/speech-renditions')).body;
+  const text = () => lastRegistration().words.map(w => w.text).join(' ');
+  const highlights = [];
+  document.getElementById('original').contentWindow.postMessage = data => {
+    if (data.type === 'highlight') highlights.push(data.index);
+  };
+  assert.equal(text(),'Claim. Continue. Final.');
+  clips[0].currentTime = .25;
+  runFrame();
+  assert.equal(highlights.at(-1),3);
+  message({type:'follow',enabled:false});
+  toggle.click();
+  await flush();
+  assert.equal(text(),'Claim. Footnote: Explanation. Continue. Final.');
+  assert.equal(lastRegistration().playbackWord,3);
+  assert.equal(clips[1].currentTime,.6);
+  assert.equal(follow.hidden,false);
+  message({type:'read',index:2});
+  await flush();
+  assert.equal(clips[2].currentTime,.4);
+  toggle.click();
+  await flush();
+  assert.equal(text(),'Claim. Continue. Final.');
+  assert.equal(lastRegistration().playbackWord,1);
+  assert.equal(clips[3].currentTime,.2);
+  assert.equal(highlights.at(-1),3);
+  await button.onclick();
+  await flush();
+  assert.deepEqual(progress.at(-1),{view:'original',index:3,length:5});
+  toggle.click();
+  await flush();
+  assertPaused(button);
+  assert.equal(clips.length,4);
+  assert.equal(highlights.at(-1),3);
+  await button.onclick();
+  await flush();
+  assert.equal(clips[4].currentTime,.6);
+});
+
+test('changing footnote settings on a page without notes leaves the current audio alone',async t => {
+  const {clips,requests} = await setup(t);
+  const before = requests.length;
+  document.getElementById('read-footnotes').click();
+  await flush();
+  assert.equal(clips.length,1);
+  assert.equal(clips[0].paused,false);
+  assert.equal(requests.length,before);
 });

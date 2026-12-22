@@ -50,6 +50,7 @@ test('worker restricts actions and destinations, uses the browser page URL, and 
 test('on-page player pauses, resumes, rejects stale speech, refreshes and cleans up', async t => {
   const {JSDOM} = await import('jsdom');
   const {readingSurface,splitReading} = await import('../web/reading.js');
+  const {footnoteIndex,narrationSequence} = await import('../web/footnotes.js');
   const dom = new JSDOM('<article><p>Hello world.</p></article>',{runScripts:'outside-only',url:'https://example.com',pretendToBeVisual:true});
   t.after(()=>dom.window.close());
   const w=dom.window;
@@ -69,9 +70,11 @@ test('on-page player pauses, resumes, rejects stale speech, refreshes and cleans
     async decodeAudioData(){return {};}
     createBufferSource(){const node={playbackRate:{value:1},connect(){},start(){this.started=true;},stop(){this.stopped=true;}};sources.push(node);return node;}
   };
-  let reply;
-  w.chrome={runtime:{sendMessage:()=>new Promise(resolve=>{reply=resolve;})}};
-  const code=`(() => {const readingSurface=${readingSurface};const splitReading=${splitReading};${readFileSync(new URL('../extension/content.js',import.meta.url),'utf8')}\n})()`;
+  let reply,spoken;
+  const settings={};
+  w.chrome={runtime:{sendMessage:body=>new Promise(resolve=>{spoken=body.text;reply=resolve;})},
+    storage:{local:{get:async()=>({...settings}),set:async value=>Object.assign(settings,value)}}};
+  const code=`(() => {const footnoteIndex=${footnoteIndex};const narrationSequence=${narrationSequence};const readingSurface=${readingSurface};const splitReading=${splitReading};${readFileSync(new URL('../extension/content.js',import.meta.url),'utf8')}\n})()`;
   const flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
   const clip={ok:true,value:{audio:'AA==',words:[{index:0,start:0,end:1}]}};
   w.eval(code);
@@ -84,7 +87,19 @@ test('on-page player pauses, resumes, rejects stale speech, refreshes and cleans
   ui.getElementById('refresh').click();reply(clip);await flush();assert.equal(sources.length,1);
   w.document.querySelector('p').textContent='Changed text.';await flush();assert.equal(ui.getElementById('play').disabled,true);
   ui.getElementById('refresh').click();assert.equal(ui.getElementById('play').disabled,false);
+  w.history.replaceState(null,'','#section');
+  w.document.querySelector('article').innerHTML='<p>Story.<a id="footnote-anchor-1" href="https://example.com/#footnote-1">1</a> End.</p><div class="footnote"><a id="footnote-1" href="#footnote-anchor-1">1</a><p>Extra detail.</p></div>';
+  await flush();
+  ui.getElementById('refresh').click();
+  await ui.getElementById('play').onclick();
+  assert.equal(spoken,'Story. End.');
+  ui.getElementById('read-footnotes').click();
+  await flush();
+  assert.equal(spoken,'Story. Footnote: Extra detail. End.');
+  assert.equal(settings.readFootnotes,true);
   ui.getElementById('close').click();assert.equal(audio.state,'closed');assert.equal(w.__voicesitePlayer,undefined);
   assert.equal(w.document.querySelectorAll('style').length,0);
-  w.eval(code);assert.equal(typeof w.__voicesitePlayer,'function');w.eval(code);assert.equal(w.__voicesitePlayer,undefined);
+  w.eval(code);assert.equal(typeof w.__voicesitePlayer,'function');
+  await flush();assert.equal(ui.getElementById('read-footnotes').checked,true);
+  w.eval(code);assert.equal(w.__voicesitePlayer,undefined);
 });

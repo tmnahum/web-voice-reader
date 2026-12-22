@@ -62,3 +62,43 @@ test('archived links navigate locally, support new tabs, and update dynamic link
     release();
   } finally { dom.window.close(); }
 });
+
+test('same-document jumps stay in the saved article, including named, encoded and dynamically inserted targets',async t => {
+  const page = 'https://source.example/posts/story?chapter=1';
+  const dom = new JSDOM(`<base href="https://cdn.example/assets/"><button id="play">Play</button>
+    <article><a href="#fn%3A1"><sup>1</sup></a><details><summary>More</summary>
+    <a id="fn:1" href="${page}#back" target="_blank">Return</a></details>
+    <a name="back"></a><a href="#play">Outside</a><a href="#snapshot=oops">Missing</a>
+    <a href="/posts/story?chapter=2#fn:1">Next chapter</a></article>`,
+    {url:'https://archive.example/archive/123#snapshot=123',runScripts:'outside-only'});
+  const view = dom.window, {document} = view;
+  t.after(() => view.close());
+  const root = document.querySelector('article'), paths = [], scrolled = [];
+  let jumps = 0;
+  view.Element.prototype.scrollIntoView = function () { scrolled.push(this); };
+  const release = view.eval('(' + archiveLinks + ')')(root,page,'https://archive.example',path => paths.push(path),() => jumps++);
+  const [ref,back,named,outside,missing,next] = root.querySelectorAll('a');
+  ref.firstChild.click();
+  assert.equal(document.activeElement,back);
+  assert.equal(document.querySelector('details').open,true);
+  assert.equal(back.getAttribute('href'),'#back');
+  assert.ok(!back.hasAttribute('target'));
+  back.click();
+  assert.deepEqual(scrolled,[back,named]);
+  outside.click();
+  missing.click();
+  assert.deepEqual(scrolled,[back,named]);
+  assert.equal(view.location.hash,'#snapshot=123');
+  assert.deepEqual(paths,[]);
+  assert.equal(jumps,2);
+  const target = document.createElement('h2');
+  target.dataset.vsAnchor = 'Résumé [1]';
+  root.append(target);
+  outside.href = page+'#R%C3%A9sum%C3%A9%20%5B1%5D';
+  await Promise.resolve();
+  outside.click();
+  assert.equal(scrolled.at(-1),target);
+  next.click();
+  assert.deepEqual(paths,['/https://source.example/posts/story?chapter=2']);
+  release();
+});

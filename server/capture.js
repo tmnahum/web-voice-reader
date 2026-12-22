@@ -1,6 +1,5 @@
 import { JSDOM, VirtualConsole } from 'jsdom';
-import createDOMPurify from 'dompurify';
-import { Readability } from '@mozilla/readability';
+import { extractReader } from './reader.js';
 import postcss from 'postcss';
 import valueParser from 'postcss-value-parser';
 import { loadFavicons } from './favicons.js';
@@ -21,10 +20,8 @@ export async function captureDocument(url, response, mode, fetcher = fetchPublic
   const charset = response.type.match(/charset=["']?([^\s;"']+)/i)?.[1] || 'utf-8';
   let html; try { html = new TextDecoder(charset).decode(response.body); } catch { html = response.body.toString('utf8'); }
   const dom = new JSDOM(html, domOptions(response.url));
-  let readerDom;
   try {
     const { document } = dom.window;
-    const purifier = createDOMPurify(dom.window);
     const base = document.baseURI;
     const scriptsDisabled = response.rendered || mode === 'html';
     if (scriptsDisabled) {
@@ -34,8 +31,7 @@ export async function captureDocument(url, response, mode, fetcher = fetchPublic
       }
     }
     prepareImages(document, base);
-    let article;
-    try { article = new Readability(document.cloneNode(true), { maxElemsToParse: 60000 }).parse(); } catch { /* fall back to visible body */ }
+    const {article, readerHtml, text, wordCount} = extractReader(document, response.url);
     const title = article?.title || document.title || new URL(response.url).hostname;
     // Original replay keeps the source markup and behavior. It is served in an
     // opaque-origin sandbox; only reader HTML is sanitized for our own document.
@@ -68,7 +64,7 @@ export async function captureDocument(url, response, mode, fetcher = fetchPublic
       if (!el.hasAttribute('data-read-id')) el.setAttribute('data-read-id', `source-${blocks.length}`);
       blocks.push({ id: el.getAttribute('data-read-id'), text, tag: el.tagName.toLowerCase() });
     }
-    for (const a of document.querySelectorAll('a')) {
+    for (const a of document.querySelectorAll('a[href], area[href]')) {
       if (a.getAttribute('href')?.startsWith('#')) continue;
       try { const dest = new URL(a.getAttribute('href') || '', base); a.href = ['http:', 'https:', 'mailto:'].includes(dest.protocol) ? dest.href : '#'; } catch { a.removeAttribute('href'); }
       a.target = '_blank'; a.rel = 'noopener noreferrer'; a.removeAttribute('ping');
@@ -165,16 +161,6 @@ export async function captureDocument(url, response, mode, fetcher = fetchPublic
     for (const el of document.querySelectorAll('style')) { try { el.textContent = await css(el.textContent, base); } catch { /* retain CSS the browser may still parse */ } }
     for (const el of document.querySelectorAll('[style]')) { try { el.setAttribute('style', (await css(`x{${el.getAttribute('style')}}`, base)).replace(/^x\{|\}$/g, '')); } catch { /* retain original declaration */ } }
     prepareImages(document, base);
-    readerDom = new JSDOM(article?.content || document.body.innerHTML, domOptions(response.url));
-    prepareImages(readerDom.window.document, base);
-    for (const a of readerDom.window.document.querySelectorAll('a')) { try { a.href = new URL(a.getAttribute('href'), base).href; } catch { a.removeAttribute('href'); } a.target = '_blank'; a.rel = 'noopener noreferrer'; }
-    const readerHtml = purifier.sanitize(readerDom.window.document.body.innerHTML, {
-      ADD_ATTR:['target'], ALLOW_DATA_ATTR:false,
-      FORBID_TAGS:['style','link','form','input','button','textarea','select','iframe','svg','math','audio','video','source','object','embed','picture','template','dialog'],
-      FORBID_ATTR:['style','class','id','name','autofocus','contenteditable','tabindex','ping','accesskey','popover'],
-    });
-    readerDom.window.document.body.innerHTML = readerHtml;
-    const text = readerDom.window.document.body.textContent.replace(/\s+/g, ' ').trim();
     for (const oldViewport of document.querySelectorAll('meta[name=viewport]')) oldViewport.remove();
     const viewport = document.createElement('meta');
     viewport.name = 'viewport'; viewport.content = 'width=device-width, initial-scale=1'; document.head.append(viewport);
@@ -182,16 +168,15 @@ export async function captureDocument(url, response, mode, fetcher = fetchPublic
     spacer.setAttribute('aria-hidden', 'true'); spacer.style.cssText = 'height:135px;clear:both;pointer-events:none'; document.body.append(spacer);
     if (!text.trim() || /^(loading|please wait)[\s.!…]*$/i.test(text.trim())) throw new PageContentError('The page contains no readable content. Try a public article or open the link directly.');
     return {
-      favicons:await favicons, captureVersion:6,
+      favicons:await favicons, captureVersion:7,
       capturedColorScheme:response.rendered && ['light','dark'].includes(response.colorScheme) ? response.colorScheme : null,
       captureMethod:response.rendered ? 'browser' : 'html', scriptsDisabled:!!scriptsDisabled,
       url, finalUrl:response.url, title, byline:article?.byline || '', excerpt:article?.excerpt || text.slice(0,180),
-      readerHtml, text, blocks, originalHtml:dom.serialize(), wordCount:text.split(/\s+/).filter(Boolean).length,
+      readerHtml, text, blocks, originalHtml:dom.serialize(), wordCount,
       readerFallback:!article, assets:{saved:[...cache.values()].filter(v => v.startsWith('data:text/css;')).length,missing,bytes},
       capturedAt:new Date().toISOString(),
     };
   } finally {
-    readerDom?.window.close();
     dom.window.close();
   }
 }
