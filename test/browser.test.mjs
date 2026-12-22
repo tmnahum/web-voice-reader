@@ -233,6 +233,122 @@ test('saving, sandbox narration, paused seek, reader, versions and browser-local
   await accessibility(page);
 });
 
+// Check the actual painted range. Advancing word messages alone don't mean
+// that a range still points into the visible article.
+function highlightedWord() {
+  const range = [...(CSS.highlights?.get('voicesite-reading') || [])][0];
+  return range && !range.collapsed && range.getBoundingClientRect().width > 0 ? range.toString() : '';
+}
+
+test('Back opens a readable original once and highlights the resumed narration',async t => {
+  const {page,store} = await setup(t);
+  const saved = store.save(article('https://example.org/history'));
+  await page.goto('/archive/'+saved.id);
+  await page.waitForSelector('#seek:enabled');
+  await page.click('#play');
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  await page.click('#play');
+  await page.goto('/effect-studio');
+  let loads = 0;
+  page.on('request',request => { if (request.url().endsWith('/snapshots/'+saved.id+'/original')) loads++; });
+  await page.goBack();
+  await page.waitForSelector('#seek:enabled');
+  assert.ok(loads <= 1, 'History and the viewer must not both reload the saved page');
+  await page.click('#play');
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  const frame = page.frames().find(frame => frame.url().endsWith('/original'));
+  await frame.waitForFunction(highlightedWord);
+  assert.ok(await frame.evaluate(highlightedWord));
+});
+
+test('a saved page keeps its spoken word across tab changes, redraws and a paused view switch',async t => {
+  const {page} = await setup(t);
+  let registrations = 0;
+  page.on('request',request => { if (request.url().endsWith('/speech-renditions')) registrations++; });
+  await openArticle(page);
+  const frame = page.frames().find(frame => frame.url().endsWith('/original'));
+  await page.click('#play');
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  await frame.waitForFunction(highlightedWord);
+  await page.click('#play');
+  const word = await frame.evaluate(highlightedWord);
+  assert.ok(word);
+  const position = await page.inputValue('#seek');
+  const before = registrations;
+  await frame.evaluate(() => {
+    document.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:100}));
+    Object.defineProperty(document,'hidden',{configurable:true,value:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+    const body = document.body;
+    body.replaceWith(body.cloneNode(true));
+    CSS.highlights.clear();
+    document.querySelectorAll('style').forEach(style => style.remove());
+  });
+  assert.equal(await frame.evaluate(highlightedWord),'');
+  await frame.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await frame.waitForFunction(highlightedWord);
+  assert.equal(await frame.evaluate(highlightedWord),word);
+  assert.equal(await frame.evaluate(() => [...document.querySelectorAll('style')].filter(s => s.textContent.includes('::highlight(voicesite-reading)')).length),1);
+  await page.waitForSelector('#follow-narration');
+  // A temporary loading message must not become the permanent word map.
+  await page.evaluate(() => {
+    window.loadingWords = new Promise(resolve => {
+      function check(event) {
+        if (event.data?.type !== 'words' || event.data.words?.[0]?.text !== 'Loading…') return;
+        window.removeEventListener('message', check);
+        resolve(true);
+      }
+      window.addEventListener('message', check);
+    });
+  });
+  await frame.evaluate(() => {
+    window.article = document.body.cloneNode(true);
+    document.body.textContent = 'Loading…';
+  });
+  await page.waitForFunction(() => window.loadingWords);
+  assert.equal(await frame.evaluate(highlightedWord),'');
+  await frame.evaluate(async () => {
+    window.article.hidden = true;
+    document.body.replaceWith(window.article);
+    // Let the reader inspect the replacement before it becomes visible.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    window.article.hidden = false;
+  });
+  await frame.waitForFunction(highlightedWord);
+  assert.equal(await frame.evaluate(highlightedWord),word);
+  // Refreshing the article with extra words calls for a new view mapping,
+  // while the original narration and its position must remain unchanged.
+  await frame.evaluate(() => {
+    const node = [...CSS.highlights.get('voicesite-reading')][0].startContainer;
+    node.data = 'An updated introduction. ' + node.data;
+  });
+  await frame.waitForFunction(highlightedWord);
+  assert.equal(await frame.evaluate(highlightedWord),word);
+  await frame.goto(frame.url());
+  await frame.waitForFunction(highlightedWord);
+  assert.equal(await frame.evaluate(highlightedWord),word);
+  assert.equal(await page.getAttribute('#play','aria-label'),'Play narration');
+  assert.equal(await page.inputValue('#seek'),position);
+  assert.equal(registrations,before);
+  await page.click('#reader-mode');
+  await page.waitForFunction(highlightedWord);
+  assert.equal(await page.evaluate(highlightedWord),word);
+  await page.evaluate(() => {
+    CSS.highlights.clear();
+    window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+  });
+  assert.equal(await page.evaluate(highlightedWord),word);
+  assert.ok(await page.locator('#follow-narration').isVisible());
+  await page.click('#play');
+  await page.waitForFunction(value => Number(document.querySelector('#seek').value) > value + .6,Number(position));
+  await page.click('#play');
+  assert.ok(await page.evaluate(highlightedWord));
+  assert.equal(registrations,before);
+});
+
 test('mobile widths, reader controls, speed, theme and editable title', async t => {
   const {page} = await setup(t,{width:390,mobile:true});
   await page.goto('/');

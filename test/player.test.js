@@ -6,6 +6,8 @@ import { createPlayer } from '../web/player.js';
 
 async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, seekDuringRegistration, timings, status = 'complete'} = {}) {
   const dom = new JSDOM(readFileSync(new URL('../web/index.html',import.meta.url),'utf8'));
+  const template = dom.window.document.getElementById('original-frame');
+  template.replaceWith(template.content);
   dom.window.document.getElementById('viewer').hidden = false;
   dom.window.document.getElementById('reader').hidden = false;
   dom.window.document.getElementById('reader').textContent = 'Title Hello world';
@@ -176,6 +178,37 @@ test('hidden tabs keep time and remember the next clip without animation frames'
   assert.equal(document.getElementById('seek').value,'1.6');
   await button.onclick();
   assert.deepEqual(bookmarks.at(-1),{id:'page',point:{view:'original',index:1,length:2}});
+});
+
+test('returning to a frozen page recovers the current word and one animation loop, respecting pause',async t => {
+  const timings = [{index:0,start:0,end:.5},{index:1,start:.5,end:1}];
+  const {clips,button,frames,requests,runFrame} = await setup(t,{timings});
+  const highlights = [];
+  document.getElementById('original').contentWindow.postMessage = data => {
+    if (data.type === 'highlight') highlights.push(data.index);
+  };
+  const before = requests.length;
+  frames.clear();
+  clips[0].currentTime = .75;
+  Object.defineProperty(document,'hidden',{value:false});
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  assert.deepEqual(highlights,[1]);
+  assert.equal(frames.size,1);
+  frames.clear();
+  clips[0].currentTime = .2;
+  window.dispatchEvent(new window.PageTransitionEvent('pageshow',{persisted:true}));
+  assert.equal(highlights.at(-1),0);
+  assert.equal(frames.size,1);
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  runFrame();
+  assert.equal(frames.size,1);
+  await button.onclick();
+  await flush();
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  assertPaused(button);
+  assert.equal(frames.size,0);
+  assert.equal(clips.length,1);
+  assert.equal(requests.length,before);
 });
 
 test('ending a chunk continues playback and ignores events from the old clip', async t => {

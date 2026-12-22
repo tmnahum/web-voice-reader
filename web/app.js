@@ -11,6 +11,12 @@ const homeTitle = document.title;
 let current = null, mode = 'original', activeScreen, routeController;
 let releaseArchiveLinks, retry, darkMode, switchingView = false;
 
+// A static iframe can be restored by browser history before the viewer opens,
+// leaving the saved page without layout even after the frame becomes visible.
+// Let setMode load the chosen snapshot into a fresh frame instead.
+const originalFrame = $('original-frame');
+originalFrame.replaceWith(originalFrame.content);
+
 function syncPageTheme() {
   $('original').contentWindow?.postMessage({voicesite:true, type:'theme', dark:darkMode}, '*');
 }

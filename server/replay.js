@@ -19,12 +19,24 @@ export function installReplay(app, read) {
         setTheme(event.data.dark === true);
       });
       (${archiveLinks.toString()})(document, document.baseURI, location.origin, path => send('navigate', {path}));
-      let buildToken;
+      let buildToken, pendingBuild;
       const surface = (${readingSurface.toString()})(document.body, (words,limited) => send('words', {words,limited,token:buildToken}), index => send('read', {index}), enabled => send('follow', {enabled}), 100000);
+      // A frame can finish loading before its parent gives it a viewport.
+      // Scanning then would report an empty page and replace valid mappings.
+      function buildWhenVisible() {
+        if (!pendingBuild || !innerWidth || !innerHeight) return;
+        const {token, imageText} = pendingBuild;
+        pendingBuild = null;
+        buildToken = token;
+        surface.build(imageText);
+      }
+      addEventListener('resize', buildWhenVisible);
+      addEventListener('pageshow', buildWhenVisible);
+      document.addEventListener('visibilitychange', buildWhenVisible);
       addEventListener('message', event => {
         if (event.source !== parent || !event.data?.voicesite) return;
         if (event.data.type === 'images') send('images', {urls:surface.images(), token:event.data.token});
-        if (event.data.type === 'build') { buildToken = event.data.token; surface.build(event.data.imageText); }
+        if (event.data.type === 'build') { pendingBuild = event.data; buildWhenVisible(); }
         if (event.data.type === 'anchor') send('anchor', {anchor:surface.anchor(), token:event.data.token});
         if (event.data.type === 'restore') surface.restore(event.data.anchor);
         if (event.data.type === 'highlight') surface.highlight(event.data.index, event.data.mode);

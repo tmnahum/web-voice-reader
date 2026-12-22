@@ -26,8 +26,25 @@ export function createPlayer(openReader, saveProgress = () => {}) {
       : {view:speechMode,index,length:words.length};
     saveProgress(snapshot,index > 0 && !completed ? point : null);
   }
+  function prepareMissingOriginal() {
+    if (mode === 'original' && !preparing && !tooLong && !viewWords.length) prepare();
+  }
+  function resumeHighlight() {
+    if (!snapshot || document.hidden) return;
+    prepareMissingOriginal();
+    // The tab can be frozen between audio events. Re-read the current clock
+    // and replace any suspended animation frame without touching playback.
+    if (playback?.ready && !playback.paused) {
+      lastHighlight = undefined;
+      tick();
+    }
+  }
   window.addEventListener('pagehide',rememberPosition);
-  document.addEventListener('visibilitychange',() => { if (document.hidden) rememberPosition(); });
+  window.addEventListener('pageshow',event => { if (event.persisted) resumeHighlight(); });
+  document.addEventListener('visibilitychange',() => {
+    if (document.hidden) rememberPosition();
+    else resumeHighlight();
+  });
   function startOver() {
     const playing = playback && !playback.paused;
     reset();
@@ -101,7 +118,7 @@ export function createPlayer(openReader, saveProgress = () => {}) {
       const target = {...anchor, index:mapped, top:anchor.top - (mode === 'original' ? $('original').getBoundingClientRect().top : 0)};
       if (mode === 'reader') surface?.restore(target); else send({type:'restore', anchor:target});
     }
-    if (playback) highlight(index);
+    if (playback || pendingSeek != null) highlight(index);
   }
 
   function followChanged(value) {
@@ -431,14 +448,16 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     if (!snapshot || mode !== 'original' || event.source !== $('original').contentWindow || !data?.voicesite) return;
     if (data.type === 'anchor' && data.token === anchorToken) anchorRequest?.(data.anchor);
     if (data.type === 'follow' && typeof data.enabled === 'boolean') followChanged(data.enabled);
-    if (data.type === 'ready' && !viewWords.length) prepare();
+    // A reload creates a fresh frame with no ranges, even while the parent
+    // still has the previous document's words and is playing its audio.
+    if (data.type === 'ready') prepare();
     if (data.type === 'words' && data.token === preparation && Array.isArray(data.words)) {
       if (data.words.length > 100_000 || data.words.some(w => typeof w?.text !== 'string' || !w.text || w.text.length > 600 || /\s/u.test(w.text) || !Number.isInteger(w.sentence))) return;
       acceptWords(data.words,data.limited === true);
     }
     if (data.type === 'read' && Number.isInteger(data.index) && viewWords[data.index]) viewRead(data.index);
   });
-  $('original').addEventListener('load', () => { if (mode === 'original' && !viewWords.length) prepare(); });
+  $('original').addEventListener('load', prepareMissingOriginal);
 
   function clearView() {
     clearTimeout(loadingTimer);

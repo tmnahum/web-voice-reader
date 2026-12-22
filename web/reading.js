@@ -2,6 +2,8 @@
 export function readingSurface(root, onWords, onClick, onFollowChange = () => {}, maxWords = Infinity) {
   let words = [], ranges = [], sentence = 0, previousBlock, lastHighlight, lastScroll = -Infinity;
   const view = root.ownerDocument.defaultView;
+  const tracksBody = root === document.body;
+  let lastImageText, repairFrame, waitingForText;
   let byNode = new WeakMap();
   const highlightedImages = new Set();
   let following = true, activeIndex = -1, activeMode = 'word', pointerDown = false;
@@ -53,7 +55,21 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     const embedded = result.ocrText || (result.kind === 'ocr' ? result.text : '');
     return [description, embedded ? `Text in image: ${embedded}` : ''].filter(Boolean).join(' ');
   }
-  function build(imageText = Object.create(null)) {
+  function cancelRepair() {
+    if (repairFrame != null) view.cancelAnimationFrame(repairFrame);
+    repairFrame = null;
+  }
+  function build(imageText = Object.create(null), repair = false) {
+    cancelRepair();
+    if (!repair) watchContent(false);
+    lastImageText = imageText;
+    if (tracksBody && !document.body) return watchContent(true);
+    const previous = words, index = activeIndex, mode = activeMode;
+    if (tracksBody && root !== document.body) {
+      root.removeEventListener('click', click, true);
+      root = document.body;
+      root.addEventListener('click', click, true);
+    }
     highlight(-1, 'word');
     lastHighlight = null; words = []; ranges = []; sentence = 0; previousBlock = null;
     byNode = new WeakMap();
@@ -80,6 +96,7 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
         for (let start = match.index; start < end;) {
           if (words.length === maxWords) {
             words = []; ranges = []; byNode = new WeakMap();
+            watchContent(false);
             onWords(words,true);
             return;
           }
@@ -97,8 +114,70 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
       if (first < words.length) byNode.set(node, {first,end:words.length});
       if (isImage) sentence++;
     }
-    onWords(words);
+    if (repair && !words.length) {
+      // A redraw may remove the article and insert its replacement later.
+      // Wait for another change without publishing a transient empty view.
+      watchContent(true);
+      activeIndex = index;
+      activeMode = mode;
+      return;
+    }
+    if (repair && previous.length === words.length && words.every((word,i) => word.text === previous[i].text)) {
+      // The nodes changed but the narration and word indices are still valid.
+      highlight(index, mode);
+    } else {
+      // A fresh frame may initially have no text. During a redraw, a loading
+      // message can also arrive before the spoken passage is rendered.
+      watchContent(!words.length || (repair && (index >= 0 || previous.length > 0)));
+      onWords(words);
+    }
   }
+
+  // Live DOM ranges collapse when scripts replace text, even with identical
+  // content. Check the spoken word rather than rescanning on every mutation.
+  function stale(index) {
+    const entry = ranges[index];
+    if (!entry) return false;
+    const {range, image} = entry;
+    if (range.collapsed || !range.startContainer.isConnected) return true;
+    if (image) return !image.isConnected;
+    const node = range.startContainer;
+    return node !== range.endContainer || node.nodeType !== 3 ||
+      node.data.slice(range.startOffset,range.endOffset) !== words[index].text;
+  }
+  function scheduleRepair() {
+    if (repairFrame != null || document.hidden) return;
+    repairFrame = view.requestAnimationFrame(() => {
+      repairFrame = null;
+      if (!document.body || !view.innerWidth || !view.innerHeight) return;
+      build(lastImageText, true);
+    });
+  }
+  const changes = new view.MutationObserver(records => {
+    if (stale(activeIndex) || (waitingForText && records.some(record =>
+      record.type !== 'childList' || record.addedNodes.length))) scheduleRepair();
+  });
+  function watchContent(waiting) {
+    if (waitingForText === waiting) return;
+    waitingForText = waiting;
+    const options = {subtree:true,childList:true,characterData:true};
+    // An article may be mounted hidden, then revealed without adding nodes.
+    // Only watch styling changes while the spoken passage is missing.
+    if (waiting) options.attributeFilter = ['hidden','aria-hidden','class','style'];
+    changes.observe(tracksBody ? document : root, options);
+  }
+  watchContent(false);
+  function repaint() {
+    if (document.hidden) return;
+    cancelRepair();
+    if (waitingForText || stale(activeIndex)) return scheduleRepair();
+    if (activeIndex < 0) return;
+    lastHighlight = null;
+    lastScroll = -Infinity;
+    highlight(activeIndex,activeMode);
+  }
+  document.addEventListener('visibilitychange', repaint);
+  view.addEventListener('pageshow', repaint);
   function keepInView(range) {
     const view = root.ownerDocument.defaultView;
     if (!following || !range.getBoundingClientRect || view.performance.now() - lastScroll < 800) return;
@@ -130,6 +209,7 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
   }
   function highlight(index, mode) {
     activeIndex = index; activeMode = mode;
+    if (index >= 0 && stale(index)) return scheduleRepair();
     const key = `${mode}:${index}`;
     if (key === lastHighlight) return;
     lastHighlight = key;
@@ -137,6 +217,8 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     for (const image of highlightedImages) image.classList.remove('voicesite-image-reading');
     highlightedImages.clear();
     if (mode === 'none' || !words[index]) return;
+    watchContent(false);
+    if (!style.isConnected) document.head?.append(style);
     const selected = mode === 'sentence' ? ranges.filter((_, i) => words[i].sentence === words[index].sentence) : [ranges[index]];
     if (view.Highlight && view.CSS?.highlights) view.CSS.highlights.set('voicesite-reading', new view.Highlight(...selected.map(x => x.range)));
     for (const {image} of selected) {
@@ -196,6 +278,10 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     lastScroll = -Infinity;
   }
   return {build, images, highlight, setFollowing, anchor, restore, destroy() {
+    changes.disconnect();
+    cancelRepair();
+    document.removeEventListener('visibilitychange', repaint);
+    view.removeEventListener('pageshow', repaint);
     listeners.forEach(([type, handler]) => view.removeEventListener(type, handler, true));
     root.removeEventListener('click', click, true); highlight(-1); style.remove();
   }};
