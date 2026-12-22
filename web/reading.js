@@ -1,5 +1,5 @@
 // Runs in both the clean reader and the sandboxed saved page. No parent DOM access.
-export function readingSurface(root, onWords, onClick, onFollowChange = () => {}, maxWords = Infinity) {
+export function readingSurface(root, onWords, onClick, onFollowChange = () => {}, maxWords = Infinity, indexNotes) {
   let words = [], ranges = [], sentence = 0, previousBlock, lastHighlight, lastScroll = -Infinity;
   const view = root.ownerDocument.defaultView;
   const tracksBody = root === document.body;
@@ -37,8 +37,11 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     ['blur', pointerEnd], ['scroll', draggedScroll]];
   listeners.forEach(([type, handler]) => view.addEventListener(type, handler, {capture:true, passive:true}));
   const style = document.createElement('style');
-  style.textContent = '::highlight(voicesite-reading){background:#dce7a5;color:#203427} .voicesite-image-reading{outline:4px solid #9aae56!important;outline-offset:4px}';
-  document.head.append(style);
+  function installStyle() {
+    style.textContent = '::highlight(voicesite-reading){background:#dce7a5;color:#203427} .voicesite-image-reading{outline:4px solid #9aae56!important;outline-offset:4px}';
+    document.head?.append(style);
+  }
+  installStyle();
   function imageSource(img) { return img.getAttribute('src') || img.currentSrc || ''; }
   function images() {
     return [...new Set([...root.querySelectorAll('img')].filter(img =>
@@ -59,6 +62,34 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     if (repairFrame != null) view.cancelAnimationFrame(repairFrame);
     repairFrame = null;
   }
+  function visible(element) {
+    if (element.closest('script,style,noscript,textarea,input,select,button,[hidden],[aria-hidden="true"],svg,.article-meta,.article-end')) return false;
+    return element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden' && getComputedStyle(element).display !== 'none';
+  }
+  // Visit a note in place of its first visible reference. Leave the DOM in
+  // source order so links, selections and the site's own scripts still work.
+  function* readingOrder() {
+    const notes = indexNotes?.(root);
+    const visited = new Set();
+    const filter = notes?.references.size || notes?.backlinks.size ? node => {
+      if (notes.bodies.has(node) || notes.backlinks.has(node) || notes.references.has(node.parentNode)) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    } : null;
+    function* walk(container, marker = null) {
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (notes?.references.has(node)) {
+          const body = notes.references.get(node);
+          if (!marker && body && !visited.has(body) && visible(node)) {
+            visited.add(body);
+            yield* walk(body,node);
+          }
+        } else if (node.nodeType === 3 || node.tagName === 'IMG') yield {node,marker};
+      }
+    }
+    yield* walk(root);
+  }
   function build(imageText = Object.create(null), repair = false) {
     cancelRepair();
     if (!repair) watchContent(false);
@@ -73,20 +104,24 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     highlight(-1, 'word');
     lastHighlight = null; words = []; ranges = []; sentence = 0; previousBlock = null;
     byNode = new WeakMap();
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-    let node;
-    while ((node = walker.nextNode())) {
+    let previousNote = null;
+    for (const {node,marker} of readingOrder()) {
       const isImage = node.nodeType === 1 && node.tagName === 'IMG';
-      if (node.nodeType !== 3 && !isImage) continue;
       if (!isImage && !/\S/u.test(node.data)) continue;
       const element = isImage ? node : node.parentElement;
-      if (element.closest('script,style,noscript,textarea,input,select,button,[hidden],[aria-hidden="true"],svg,.article-meta,.article-end')) continue;
       if (isImage && element.closest('[role="presentation"],[role="none"]')) continue;
-      if (!element.getClientRects().length || getComputedStyle(element).visibility === 'hidden' || getComputedStyle(element).display === 'none') continue;
+      if (!visible(element)) continue;
       const text = isImage ? imageReading(node, imageText[imageSource(node)]) : node.textContent;
       const block = element.closest('p,li,h1,h2,h3,h4,h5,h6,blockquote,figcaption,td,pre,div,article') || root;
-      if (block !== previousBlock || isImage) sentence++;
+      if (marker !== previousNote || block !== previousBlock || isImage) sentence++;
       previousBlock = block;
+      if (marker && marker !== previousNote && words.length < maxWords) {
+        const range = document.createRange();
+        range.selectNodeContents(marker);
+        ranges.push({range,marker});
+        words.push({text:'Footnote:',sentence,link:false,footnote:true});
+      }
+      previousNote = marker;
       const first = words.length;
       const link = !!element.closest('a[href]');
       for (const match of text.matchAll(/\S+/gu)) {
@@ -106,7 +141,9 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
           if (isImage) range.selectNode(node);
           else { range.setStart(node, start); range.setEnd(node, at); }
           ranges.push({range, image:isImage ? node : null});
-          words.push({text:text.slice(start,at), sentence, link});
+          const word = {text:text.slice(start,at), sentence, link};
+          if (marker) word.footnote = true;
+          words.push(word);
           start = at;
         }
         if (/[.!?][”’"')\]]*$/.test(match[0])) sentence++;
@@ -122,7 +159,7 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
       activeMode = mode;
       return;
     }
-    if (repair && previous.length === words.length && words.every((word,i) => word.text === previous[i].text)) {
+    if (repair && previous.length === words.length && words.every((word,i) => word.text === previous[i].text && word.footnote === previous[i].footnote)) {
       // The nodes changed but the narration and word indices are still valid.
       highlight(index, mode);
     } else {
@@ -138,7 +175,8 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
   function stale(index) {
     const entry = ranges[index];
     if (!entry) return false;
-    const {range, image} = entry;
+    const {range, image, marker} = entry;
+    if (marker) return !marker.isConnected || range.startContainer !== marker;
     if (range.collapsed || !range.startContainer.isConnected) return true;
     if (image) return !image.isConnected;
     const node = range.startContainer;
@@ -170,10 +208,13 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
   function repaint() {
     if (document.hidden) return;
     cancelRepair();
-    if (waitingForText || stale(activeIndex)) return scheduleRepair();
+    lastScroll = -Infinity;
+    // A layout switch can hide the old copy without disconnecting its text.
+    // Check geometry on return, outside the page's mutation observer.
+    const range = ranges[activeIndex]?.range;
+    if (waitingForText || stale(activeIndex) || range?.getClientRects?.().length === 0) return scheduleRepair();
     if (activeIndex < 0) return;
     lastHighlight = null;
-    lastScroll = -Infinity;
     highlight(activeIndex,activeMode);
   }
   document.addEventListener('visibilitychange', repaint);
@@ -207,8 +248,15 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
       lastScroll = view.performance.now();
     }
   }
-  function highlight(index, mode) {
+  function highlight(index, mode, rebuild = false) {
+    if (words[index]?.footnote !== words[activeIndex]?.footnote) lastScroll = -Infinity;
     activeIndex = index; activeMode = mode;
+    // A page can empty the stylesheet or hide a passage without removing
+    // either node. Manual sync rebuilds both even for the same spoken word.
+    if (rebuild) {
+      installStyle();
+      return build(lastImageText, true);
+    }
     if (index >= 0 && stale(index)) return scheduleRepair();
     const key = `${mode}:${index}`;
     if (key === lastHighlight) return;
@@ -218,7 +266,7 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     highlightedImages.clear();
     if (mode === 'none' || !words[index]) return;
     watchContent(false);
-    if (!style.isConnected) document.head?.append(style);
+    if (!style.isConnected) installStyle();
     const selected = mode === 'sentence' ? ranges.filter((_, i) => words[i].sentence === words[index].sentence) : [ranges[index]];
     if (view.Highlight && view.CSS?.highlights) view.CSS.highlights.set('voicesite-reading', new view.Highlight(...selected.map(x => x.range)));
     for (const {image} of selected) {
@@ -229,7 +277,7 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     keepInView(ranges[index].range);
   }
   function click(event) {
-    if (event.target.closest?.('a[href],area[href],button,select,textarea,input,label,[role="button"],[contenteditable="true"]')) return;
+    if (event.target.closest?.('a[href],area[href],button,select,textarea,input,label,summary,[role="button"],[role="link"],[role="switch"],[contenteditable]:not([contenteditable="false"])')) return;
     if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !view.getSelection()?.isCollapsed) return;
     const {clientX:x,clientY:y} = event;
     const contains = ({range}) => [...range.getClientRects()].some(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
@@ -366,15 +414,18 @@ export function formatReadingTime(seconds) {
 // Match surrounding text as well as the word, so repeated headings and common
 // words map to the article rather than navigation stripped by reader mode.
 export function mapReadingWords(source, target) {
-  if (source.length === target.length && source.every((word, i) => word.text === target[i].text)) return source.map((_, i) => i);
+  if (source === target || (source.length === target.length && source.every((word, i) => word.text === target[i].text && !!word.footnote === !!target[i].footnote))) return source.map((_, i) => i);
+  // Do not match an omitted note to the same word elsewhere in the article.
+  const key = word => word?.footnote ? 'note ' + word.text : word?.text;
   const occurrences = new Map();
   target.forEach((word, i) => {
-    const list = occurrences.get(word.text) || [];
-    list.push(i); occurrences.set(word.text, list);
+    const id = key(word);
+    const list = occurrences.get(id) || [];
+    list.push(i); occurrences.set(id, list);
   });
   return source.map((word, i) => {
     let best = -1, score = -Infinity;
-    let candidates = occurrences.get(word.text) || [];
+    let candidates = occurrences.get(key(word)) || [];
     // Common words can have thousands of matches. Look near the proportional
     // position and use less frequent neighbors to recover displaced passages.
     if (candidates.length > 48) {
@@ -387,10 +438,10 @@ export function mapReadingWords(source, target) {
       }
       candidates = candidates.slice(Math.max(0,lo - 6), lo + 6);
       for (let delta = -4; delta <= 4; delta++) {
-        const neighbors = occurrences.get(source[i + delta]?.text);
+        const neighbors = occurrences.get(key(source[i + delta]));
         if (!neighbors || neighbors.length > 6) continue;
         for (const neighbor of neighbors) {
-          if (target[neighbor - delta]?.text === word.text) candidates.push(neighbor - delta);
+          if (key(target[neighbor - delta]) === key(word)) candidates.push(neighbor - delta);
         }
       }
     }

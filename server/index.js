@@ -21,6 +21,17 @@ import { createBudget, createCaptureQueue, disconnectSignal } from './work.js';
 
 try { loadEnvFile(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
 
+function needsReaderAnchors(doc) {
+  if (doc.captureVersion >= 7 || !doc.originalHtml || !doc.readerHtml?.includes('#')) return false;
+  // Earlier captures resolved even bare fragments against the page URL.
+  // Avoid parsing an entire snapshot for hashes on links to other pages.
+  const source = (doc.finalUrl || doc.url).split('#')[0].replaceAll('&','&amp;');
+  for (const [,href] of doc.readerHtml.matchAll(/\bhref=["']([^"'<>#]*)#[^"'<>]+["']/gi)) {
+    if (!href || href === source) return true;
+  }
+  return false;
+}
+
 export function createApp({
   verificationManager, store = createStore(process.env.ARCHIVE_DB || 'data/archive.sqlite3'),
   capturePage, captureLimits, faviconLoader, adminPassword = process.env.ADMIN_PASSWORD,
@@ -122,10 +133,25 @@ export function createApp({
     }
     if (!res.destroyed) res.set('Cache-Control',icons?.length ? 'private, max-age=3600' : 'private, max-age=300').json({icons:icons || []});
   });
-  app.get('/api/snapshots/:id',(req,res) => {
+  // Older Reader copies lost their fragment targets during sanitization.
+  // Re-extract only affected pages off the HTTP thread. Cache alongside the
+  // bounded document cache, leaving the immutable saved version untouched.
+  const readerQueue = createCaptureQueue({concurrency:1,capacity:4,waitMs:5000});
+  const readers = new WeakMap();
+  app.get('/api/snapshots/:id',async (req,res) => {
     const doc = read(req.params.id);
     if (!doc) return res.status(404).json({error:'Snapshot not found.'});
     const {originalHtml, favicons, ...data} = doc;
+    if (needsReaderAnchors(doc)) {
+      if (!readers.has(doc)) {
+        try {
+          const reader = await readerQueue.submit(doc.id,signal => processor.reader(doc,signal),disconnectSignal(res));
+          readers.set(doc,reader);
+        } catch { /* Retain the stored Reader if recovery is busy or unavailable. */ }
+      }
+      if (res.destroyed) return;
+      Object.assign(data,readers.get(doc));
+    }
     if (req.query.view === 'reader') { delete data.blocks; delete data.text; }
     res.json(data);
   });
@@ -145,6 +171,7 @@ export function createApp({
     closing = true;
     queue.close();
     iconQueue.close();
+    readerQueue.close();
     renditions.close();
     speech.close?.();
     await processor.close();

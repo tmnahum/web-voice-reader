@@ -34,7 +34,8 @@ export function archiveTheme(document) {
       }
       const color = node.closest('a') ? '#b9d891' : '#e0e5dc';
       set(node,'color',color);
-      set(node,'-webkit-text-fill-color',color);
+      // A fixed fill in WebKit overrides the dark ink on highlighted words.
+      set(node,'-webkit-text-fill-color','currentColor');
       set(node,'border-color','#485146');
       set(node,'box-shadow','none');
       set(node,'text-shadow','none');

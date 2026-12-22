@@ -152,7 +152,7 @@
       </div>
     </header>
     <nav class="control-bubble" aria-label="Voice reading controls">
-      <button id="follow-narration" type="button" class="button secondary" title="Jump to the spoken word and resume automatic scrolling" hidden>Follow narration</button>
+      <button id="follow-narration" type="button" class="button secondary" title="Refresh the highlight, return to the spoken word and resume automatic scrolling" hidden>Follow narration</button>
       <button id="play" class="button primary" aria-label="Play narration" title="Read aloud from here">
         <svg class="icon play-icon" aria-hidden="true"><use href="/icons.svg#play"/></svg>
         <svg class="icon pause-icon" aria-hidden="true"><use href="/icons.svg#pause"/></svg>
@@ -176,6 +176,13 @@
         <button id="faster" aria-label="Increase reading speed">+</button>
       </div>
       <button id="generate-speech" class="button" aria-live="polite" title="Prepare the entire page in this voice for replay on Voicesite.">Save full audio</button>
+      <button id="reading-settings" class="icon-button" type="button" aria-label="Reading settings" title="Reading settings" aria-expanded="false" aria-controls="reading-options">
+        <svg class="icon" aria-hidden="true"><use href="/icons.svg#settings"/></svg>
+      </button>
+      <div id="reading-options" role="group" aria-label="Reading settings" hidden>
+        <label for="read-footnotes">Read footnotes <input id="read-footnotes" type="checkbox" role="switch" aria-describedby="footnote-help"></label>
+        <p id="footnote-help">Hear each note once, at its first reference in the text.</p>
+      </div>
     </nav>
     <article id="reader" hidden>
       <div class="article-meta">
@@ -219,6 +226,7 @@
   <p>Automatic capture opens the latest copy or saves a new one. Without scripts creates a fresh copy with site scripts disabled. Wait for page lets an administrator review a rendered page before saving.</p>
   <h3>Read or listen</h3>
   <p>Choose Reader for a clean layout. Press Play or select any word to start there. Choose a voice and speed, or save the full narration for replay. Our four voices are designed for English. Pronunciation in other languages is approximate. Images and some styles still load from the live site.</p>
+  <p>Use Reading settings in the player to include footnotes. You can always select a footnote number to jump to the note and its return link to go back.</p>
   <h3>Keep a version</h3>
   <p>Use Page options to resave, switch versions or copy a link to a specific snapshot. You can also open a URL directly by typing <code><span id="domain"></span>/https://example.com</code>.</p>
   <button class="button primary" data-close>Got it</button>

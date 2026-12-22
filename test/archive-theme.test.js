@@ -13,7 +13,7 @@ test('disabling the dark overlay preserves the source dark palette and inline pr
     assert.deepEqual([...doc.querySelectorAll('html,body,p')].map(n=>n.getAttribute('style')),before);
     setTheme(true);
     assert.equal(doc.querySelector('p').style.backgroundColor,'');
-    assert.equal(doc.querySelector('p').style.getPropertyValue('-webkit-text-fill-color'),'rgb(224, 229, 220)');
+    assert.equal(doc.querySelector('p').style.getPropertyValue('-webkit-text-fill-color'),'currentcolor');
     assert.equal(doc.querySelector('p').style.color,'rgb(224, 229, 220)');
     setTheme(true);
     setTheme(false);

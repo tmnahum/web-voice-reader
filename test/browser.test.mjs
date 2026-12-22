@@ -334,6 +334,15 @@ test('a saved page keeps its spoken word across tab changes, redraws and a pause
   await frame.waitForFunction(highlightedWord);
   assert.equal(await frame.evaluate(highlightedWord),word);
   assert.equal(await frame.evaluate(() => [...document.querySelectorAll('style')].filter(s => s.textContent.includes('::highlight(voicesite-reading)')).length),1);
+  // A responsive layout may keep both copies connected while showing only one.
+  await frame.evaluate(() => {
+    const old = [...CSS.highlights.get('voicesite-reading')][0].startContainer.parentElement;
+    old.after(old.cloneNode(true));
+    old.hidden = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await frame.waitForFunction(highlightedWord);
+  assert.equal(await frame.evaluate(highlightedWord),word);
   await page.waitForSelector('#follow-narration');
   // A temporary loading message must not become the permanent word map.
   await page.evaluate(() => {
@@ -389,6 +398,62 @@ test('a saved page keeps its spoken word across tab changes, redraws and a pause
   await page.click('#play');
   assert.ok(await page.evaluate(highlightedWord));
   assert.equal(registrations,before);
+});
+
+test('Follow narration rebuilds a lost highlight on the visible text in both layouts without replaying audio',async t => {
+  const {page} = await setup(t);
+  let speechRequests = 0;
+  page.on('request',request => {
+    if (request.method() === 'POST' && request.url().includes('/speech-renditions')) speechRequests++;
+  });
+  await openArticle(page);
+  const original = page.frames().find(frame => frame.url().endsWith('/original'));
+  await page.click('#dark-mode');
+  await original.waitForFunction(() => document.documentElement.style.colorScheme === 'dark');
+  await page.click('#play');
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  await page.click('#play');
+  const position = await page.inputValue('#seek');
+  const before = speechRequests;
+  for (const view of [original,page]) {
+    if (view === page) await page.click('#reader-mode');
+    await view.waitForFunction(highlightedWord);
+    const word = await view.evaluate(highlightedWord);
+    await view.evaluate(() => {
+      const range = [...CSS.highlights.get('voicesite-reading')][0];
+      const old = range.startContainer.parentElement;
+      // A layout change can hide the old passage without disconnecting its ranges.
+      const visible = old.cloneNode(true);
+      if (window !== window.top) visible.prepend('An updated introduction. ');
+      old.after(visible);
+      old.hidden = true;
+      CSS.highlights.clear();
+      document.querySelectorAll('style').forEach(style => {
+        if (style.textContent.includes('::highlight(voicesite-reading)')) style.textContent = '';
+      });
+      document.body.style.minHeight = '300vh';
+      document.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:100}));
+      window.scrollTo({top:innerHeight,behavior:'instant'});
+    });
+    assert.equal(await view.evaluate(highlightedWord),'');
+    await page.click('#follow-narration');
+    await view.waitForFunction(highlightedWord);
+    assert.equal(await view.evaluate(highlightedWord),word);
+    const paint = await view.evaluate(() => {
+      const range = [...CSS.highlights.get('voicesite-reading')][0];
+      const rect = range.getBoundingClientRect();
+      const style = getComputedStyle(range.startContainer.parentElement,'::highlight(voicesite-reading)');
+      return {visible:rect.top >= 0 && rect.bottom <= innerHeight,
+        color:style.color,fill:style.webkitTextFillColor,background:style.backgroundColor};
+    });
+    assert.ok(paint.visible);
+    assert.notEqual(paint.background,'rgba(0, 0, 0, 0)');
+    assert.equal(paint.fill,paint.color,'Dark mode must let the highlight set its own text color');
+    assert.ok(await page.locator('#follow-narration').isHidden());
+    assert.equal(await page.getAttribute('#play','aria-label'),'Play narration');
+    assert.equal(await page.inputValue('#seek'),position);
+    assert.equal(speechRequests,before);
+  }
 });
 
 test('mobile widths, reader controls, speed, theme and editable title', async t => {
@@ -629,4 +694,89 @@ test('slow captures can be cancelled before admin sign-in, invalid pages can be 
   await page.waitForSelector('#play[data-playing][aria-busy=false]');
   await page.waitForFunction(() => document.getElementById('seek').valueAsNumber > 0);
   assert.equal(calls,2);
+});
+
+test('Substack footnotes and backlinks work in both layouts of a saved version, with optional inline speech',async t => {
+  const {page,store} = await setup(t,{width:390,height:750,mobile:true});
+  const url = 'https://example.substack.com/p/article?chapter=1';
+  const doc = article(url);
+  // An older Reader has neither target IDs nor the short link-only footnote.
+  doc.captureVersion = 6;
+  doc.readerHtml = `<p>Before.<a href="${url}#footnote-1" target="_blank">1</a> After.</p>`;
+  doc.originalHtml = `<!doctype html><html lang="en"><head><base href="${url}"><title>At the pier</title></head>
+    <body><article><p>Before.<span data-state="closed"><a class="footnote-anchor" id="footnote-anchor-1" href="#footnote-1" target="_self">1</a></span> After.</p>
+    <p>${prose.repeat(35)}</p>
+    <div class="footnote"><a id="footnote-1" class="footnote-number" href="${url}#footnote-anchor-1">1</a>
+    <div class="footnote-content"><p><a href="https://example.org/source">Further details.</a></p></div></div></article>
+    <div aria-hidden="true" style="height:180px"></div></body></html>`;
+  const {id} = store.save(doc);
+  const registrations = [], captures = [];
+  page.on('request',request => {
+    if (request.url().endsWith('/speech-renditions')) registrations.push(request.postDataJSON());
+    if (request.url().endsWith('/api/capture')) captures.push(request.url());
+  });
+  await page.goto('/archive/' + id);
+  await page.waitForSelector('#seek:enabled');
+  const version = page.url();
+  assert.ok(version.endsWith('#snapshot='+id));
+  const speech = () => registrations.at(-1).words.map(w => w.text);
+  assert.deepEqual(speech().slice(0,3),['Before.','After.','The']);
+  assert.ok(!speech().includes('Further'));
+  const original = page.frames().find(frame => frame.url().endsWith('/original'));
+  for (const view of [original,page]) {
+    if (view === page) {
+      const registered = page.waitForRequest(request => request.url().endsWith('/speech-renditions') && request.postDataJSON().view === 'reader');
+      await page.click('#reader-mode');
+      await registered;
+      await page.waitForSelector('#seek:enabled');
+      assert.ok(!speech().includes('Further'));
+    }
+    const ref = view.locator('a[href="#footnote-1"]'), back = view.locator('a[href="#footnote-anchor-1"]');
+    const inView = link => link.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return r.top > 0 && r.bottom < innerHeight-120 && document.activeElement === el;
+    });
+    await ref.click();
+    assert.ok(await inView(back));
+    await back.press('Enter');
+    assert.ok(await inView(ref));
+    assert.equal(page.url(),version);
+    assert.equal(page.context().pages().length,1);
+  }
+  assert.deepEqual(captures,[]);
+  assert.equal(store.read(id).readerHtml,doc.readerHtml);
+  const toggle = page.getByRole('switch',{name:'Read footnotes'});
+  await page.getByRole('button',{name:'Reading settings'}).click();
+  assert.equal(await toggle.isChecked(),false);
+  await fit(page);
+  await accessibility(page);
+  const next = page.waitForRequest('**/speech-renditions');
+  await toggle.check();
+  await next;
+  await page.waitForSelector('#seek:enabled');
+  assert.ok(speech().join(' ').includes('Before. Footnote: Further details. After.'));
+  assert.equal(speech().filter(text => text === 'Further').length,1);
+  assert.equal(await page.getAttribute('#play','aria-label'),'Play narration');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getAttribute('#reading-settings','aria-expanded'),'false');
+  assert.ok(await page.locator('#reading-settings').evaluate(el => el === document.activeElement));
+  await page.reload();
+  await page.waitForSelector('#seek:enabled');
+  assert.ok(speech().join(' ').includes('Before. Footnote: Further details. After.'));
+  await page.click('#play');
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  const playing = page.frames().find(frame => frame.url().endsWith('/original'));
+  await playing.locator('a[href="#footnote-1"]').click();
+  await page.waitForSelector('#follow-narration');
+  assert.equal(await page.getAttribute('#play','aria-label'),'Pause reading');
+  await page.click('#play');
+  await page.click('#reading-settings');
+  assert.equal(await toggle.isChecked(),true);
+  const filtered = page.waitForRequest('**/speech-renditions');
+  await toggle.uncheck();
+  await filtered;
+  await page.waitForSelector('#seek:enabled');
+  assert.ok(!speech().includes('Further'));
+  assert.equal(await page.getAttribute('#play','aria-label'),'Play narration');
+  assert.equal(page.url(),version);
 });

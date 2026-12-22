@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { archiveTheme } from './archive-theme.js';
 import { archiveLinks } from '../web/archive-links.js';
+import { footnoteIndex } from '../web/footnotes.js';
 import { readingSurface } from '../web/reading.js';
 
 export function installReplay(app, read) {
@@ -18,9 +19,10 @@ export function installReplay(app, read) {
         if (event.source !== parent || !event.data?.voicesite || event.data.type !== 'theme') return;
         setTheme(event.data.dark === true);
       });
-      (${archiveLinks.toString()})(document, document.baseURI, location.origin, path => send('navigate', {path}));
-      let buildToken, pendingBuild;
-      const surface = (${readingSurface.toString()})(document.body, (words,limited) => send('words', {words,limited,token:buildToken}), index => send('read', {index}), enabled => send('follow', {enabled}), 100000);
+      let buildToken, pendingBuild, surface;
+      const source = ${JSON.stringify(doc.finalUrl || doc.url || '').replaceAll('<','\\u003c')} || document.baseURI;
+      (${archiveLinks.toString()})(document, source, location.origin, path => send('navigate', {path}), () => surface?.setFollowing(false), document.baseURI);
+      surface = (${readingSurface.toString()})(document.body, (words,limited) => send('words', {words,limited,token:buildToken}), index => send('read', {index}), enabled => send('follow', {enabled}), 100000, ${footnoteIndex.toString()});
       // A frame can finish loading before its parent gives it a viewport.
       // Scanning then would report an empty page and replace valid mappings.
       function buildWhenVisible() {
@@ -39,7 +41,7 @@ export function installReplay(app, read) {
         if (event.data.type === 'build') { pendingBuild = event.data; buildWhenVisible(); }
         if (event.data.type === 'anchor') send('anchor', {anchor:surface.anchor(), token:event.data.token});
         if (event.data.type === 'restore') surface.restore(event.data.anchor);
-        if (event.data.type === 'highlight') surface.highlight(event.data.index, event.data.mode);
+        if (event.data.type === 'highlight') surface.highlight(event.data.index, event.data.mode, event.data.rebuild === true);
         if (event.data.type === 'follow') surface.setFollowing(event.data.enabled === true);
       });
       send('ready', {});

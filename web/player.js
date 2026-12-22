@@ -1,4 +1,5 @@
 import { readingSurface, wordAtTime, readingProgress, seekPoint, formatReadingTime, mapReadingWords } from './reading.js';
+import { footnoteIndex, narrationSequence } from './footnotes.js';
 import { createPlayback } from './playback.js';
 import { createRendition } from './rendition.js';
 import { createMediaControls } from './media-session.js';
@@ -9,6 +10,11 @@ const $ = id => document.getElementById(id);
 export function createPlayer(openReader, saveProgress = () => {}) {
   // Narration stays fixed across view switches. Only the word mapping changes.
   let snapshot, rendition, words = [], speechMode = 'original';
+  // Surface indices include notes so highlights, clicks and bookmarks remain
+  // stable when the audio sequence omits them.
+  let sourceWords = [], sequence;
+  const readFootnotes = $('read-footnotes');
+  readFootnotes.checked = preference('readFootnotes') === 'true';
   let mode = 'original', surface, preparation = 0, preparing = false;
   let tooLong = false, viewWords = [], toView = [], fromView = [], lastHighlight, following = true;
   let playback, frame, speed = 1, index = 0, clip = 0, currentWords = [];
@@ -21,9 +27,10 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     lastSavedWord = index;
     lastSavedView = mode;
     lastSavedTime = Date.now();
-    const point = mode !== speechMode && toView[index] >= 0
-      ? {view:mode,index:toView[index],length:viewWords.length}
-      : {view:speechMode,index,length:words.length};
+    const at = sequence.toSource[index];
+    const point = mode !== speechMode && toView[at] >= 0
+      ? {view:mode,index:toView[at],length:viewWords.length}
+      : {view:speechMode,index:at,length:sourceWords.length};
     saveProgress(snapshot,index > 0 && !completed ? point : null);
   }
   function prepareMissingOriginal() {
@@ -96,16 +103,21 @@ export function createPlayer(openReader, saveProgress = () => {}) {
   }
 
   function viewRead(at) {
+    if (viewWords[at].footnote && !readFootnotes.checked) {
+      notify('Turn on Read footnotes in Reading settings to hear this note.');
+      return;
+    }
     pendingSeek = null;
-    if (fromView[at] >= 0) return start(fromView[at]);
+    const spoken = sequence.fromSource[fromView[at]];
+    if (spoken >= 0) return start(spoken);
     // A word exclusive to the displayed view needs that view's rendition.
     selectNarration(viewWords);
-    fromView = toView = words.map((_, i) => i);
-    start(at);
+    mapView();
+    start(sequence.fromSource[at]);
   }
 
   function restoreView() {
-    const anchor = savedAnchor || (playback && following ? {index, top:window.innerHeight * .4} : null);
+    const anchor = savedAnchor || (playback && following ? {index:sequence.toSource[index], top:window.innerHeight * .4} : null);
     savedAnchor = null;
     if (mode === 'reader') surface?.setFollowing(following);
     else send({type:'follow', enabled:following});
@@ -123,23 +135,27 @@ export function createPlayer(openReader, saveProgress = () => {}) {
 
   function followChanged(value) {
     following = value;
-    $('follow-narration').hidden = !playback || following;
+    $('follow-narration').hidden = following || (!playback && pendingSeek == null);
   }
 
-  function followNarration() {
-    followChanged(true);
-    if (mode === 'reader') surface?.setFollowing(true);
-    else send({type:'follow', enabled:true});
+  function followNarration(enabled = true) {
+    followChanged(enabled);
+    if (mode === 'reader') surface?.setFollowing(enabled);
+    else send({type:'follow', enabled});
   }
-  $('follow-narration').onclick = () => { highlight(index); followNarration(); };
+  $('follow-narration').onclick = () => {
+    // The audio can outlive both the animation loop and the page's word ranges.
+    tick(true);
+    followNarration();
+  };
   const showError = text => notify(text);
 
-  function highlight(i) {
-    i = i < 0 ? -1 : (toView[i] ?? -1);
-    if (i === lastHighlight) return;
+  function highlight(i, rebuild = false) {
+    i = i < 0 ? -1 : (toView[sequence.toSource[i]] ?? -1);
+    if (!rebuild && i === lastHighlight) return;
     lastHighlight = i;
-    if (mode === 'reader') surface?.highlight(i, 'word');
-    else send({type:'highlight', index:i, mode:'word'});
+    if (mode === 'reader') surface?.highlight(i, 'word', rebuild);
+    else send({type:'highlight', index:i, mode:'word', rebuild});
   }
 
   function renderPlay() {
@@ -211,7 +227,9 @@ export function createPlayer(openReader, saveProgress = () => {}) {
 
   function selectNarration(value, view = mode) {
     rendition?.dispose();
-    words = value;
+    sourceWords = value;
+    sequence = narrationSequence(value,readFootnotes.checked);
+    words = sequence.words;
     speechMode = view;
     position = null;
     pendingSeek = null;
@@ -219,6 +237,12 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     rendition = words.length ? createRendition({
       snapshot, voice: $('voice').value, view: speechMode, words,
     }, renderSaved, showError) : null;
+  }
+
+  function mapView() {
+    // View changes must also map notes that the listener is reading silently.
+    toView = mapReadingWords(sourceWords,viewWords);
+    fromView = sourceWords === viewWords ? toView : mapReadingWords(viewWords,sourceWords);
   }
 
   function reset(keepControls = false) {
@@ -245,16 +269,15 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     }
     if (bookmark && value.length) {
       if (bookmark.view === mode && bookmark.length === value.length) {
-        index = lastSavedWord = bookmark.index;
+        index = lastSavedWord = Math.min(sequence.nextSpoken(bookmark.index),Math.max(0,words.length - 1));
         lastSavedView = mode;
         hasPosition = true;
-        savedAnchor = {index,top:window.innerHeight*.4};
+        savedAnchor = {index:sequence.toSource[index],top:window.innerHeight*.4};
         if (!waiting) notify('Your listening position is saved.',{label:'Start over',run:startOver});
       }
       bookmark = null;
     }
-    toView = mapReadingWords(words, value);
-    fromView = mapReadingWords(value, words);
+    mapView();
     restoreView();
     renderSaved();
     if (waiting && !words.length && mode === 'original' && openReader) return openReader();
@@ -275,7 +298,7 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     surface?.destroy();
     surface = null;
     if (mode === 'reader') {
-      surface = readingSurface($('reader'), acceptWords, viewRead, followChanged, 100_000);
+      surface = readingSurface($('reader'), acceptWords, viewRead, followChanged, 100_000, footnoteIndex);
       surface.build();
     } else {
       clearTimeout(loadingTimer);
@@ -290,23 +313,28 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     }
   }
 
-  function tick() {
+  function tick(rebuild = false) {
     cancelAnimationFrame(frame);
-    if (!playback?.ready || playback.paused) return;
+    if (!playback?.ready) {
+      if (rebuild) highlight(index, true);
+      return;
+    }
+    if (playback.paused && !rebuild) return;
     const time = playback.currentTime;
     const word = wordAtTime(currentWords, time);
     if (word) {
       index = rendition.data.chunks[clip].start + word.index;
       hasPosition = true;
       if (Date.now()-lastSavedTime >= 15_000) rememberPosition();
-      highlight(index);
-    } else highlight(-1);
+    }
+    // Between timed words, Follow can still return to the last spoken word.
+    highlight(word || rebuild ? index : -1, rebuild);
     const updateTime = !position || position.chunk !== clip || Math.abs(position.time - time) >= .1;
     if (updateTime) {
       position = {chunk:clip, time};
       renderReadTime();
     }
-    frame = requestAnimationFrame(tick);
+    if (!playback.paused) frame = requestAnimationFrame(() => tick());
   }
 
   function playbackChanged() {
@@ -316,7 +344,7 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     tick();
   }
 
-  function start(at, fraction) {
+  function start(at, fraction, follow = true) {
     reset(true);
     media.connect($('header-title').textContent || document.title, voice.selectedOptions[0]?.textContent || 'Narration');
     index = at;
@@ -325,7 +353,7 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     completed = false;
     playback = createPlayback(speed, playbackChanged, showError);
     renderPlay();
-    followNarration();
+    followNarration(follow);
     highlight(index);
     renderReadTime();
     if (words.length || !preparing) beginPlayback(playback, at, fraction);
@@ -386,8 +414,10 @@ export function createPlayer(openReader, saveProgress = () => {}) {
       rememberPosition();
       if (resume) start(index, target.fraction);
       else {
+        const wasFollowing = following;
         reset(true);
         pendingSeek = target.fraction;
+        followChanged(wasFollowing);
         highlight(index);
         renderReadTime();
       }
@@ -399,11 +429,54 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     setPreference('voice', voice.value);
     const resume = Boolean(playback && !playback.paused);
     if (!resume) reset();
-    selectNarration(words, speechMode);
+    selectNarration(sourceWords, speechMode);
     renderSaved();
     if (resume) start(index);
     else rendition?.preload();
   };
+
+  const settings = $('reading-settings'), options = $('reading-options');
+  function closeSettings(focus = false) {
+    if (options.hidden) return;
+    options.hidden = true;
+    settings.setAttribute('aria-expanded','false');
+    if (focus) settings.focus();
+  }
+  settings.onclick = () => {
+    if (!options.hidden) return closeSettings();
+    closeSpeeds();
+    options.hidden = false;
+    settings.setAttribute('aria-expanded','true');
+    readFootnotes.focus();
+  };
+  readFootnotes.onchange = () => {
+    setPreference('readFootnotes',readFootnotes.checked);
+    if (!sourceWords.some(word => word.footnote)) return;
+    const resume = playback && !playback.paused;
+    const inProgress = playback || hasPosition || pendingSeek != null;
+    const at = sequence.toSource[index] ?? 0;
+    const wasFollowing = following;
+    reset(resume);
+    selectNarration(sourceWords,speechMode);
+    index = inProgress ? sequence.nextSpoken(at) : 0;
+    if (index >= words.length) {
+      index = 0;
+      completed = !!words.length;
+    }
+    rememberPosition();
+    renderSaved();
+    if (resume && words.length && !completed) start(index,undefined,wasFollowing);
+    else {
+      if (!wasFollowing) followNarration(false);
+      if (inProgress && !completed) highlight(index);
+      rendition?.preload();
+    }
+  };
+  for (const type of ['click','focusin']) document.addEventListener(type,event => {
+    if (!event.target.closest('#reading-options,#reading-settings')) closeSettings();
+  });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape' && !options.hidden) closeSettings(true); });
+  window.addEventListener('blur', () => closeSettings());
 
   const presets = $('speed-presets');
   for (let step = 1; step <= 12; step++) {
@@ -472,6 +545,7 @@ export function createPlayer(openReader, saveProgress = () => {}) {
 
   function setSnapshot(id,saved) {
     rememberPosition();
+    closeSettings();
     bookmark = saved;
     lastSavedWord = -1;
     lastSavedView = null;
@@ -498,5 +572,5 @@ export function createPlayer(openReader, saveProgress = () => {}) {
     requestAnimationFrame(() => { if (token === preparation) prepare(); });
   }
 
-  return {reset, capturePosition, setSnapshot, setMode};
+  return {reset, capturePosition, setSnapshot, setMode, stopFollowing:() => followNarration(false)};
 }

@@ -28,7 +28,9 @@ The three short home-page recordings work with the Node service alone. For on-de
 
 ## Read aloud
 
-Press Play, select a word in the text, or drag the timeline to a new position. Seeking while paused stays paused. The highlight follows narration until you scroll away. **Follow narration** brings the spoken word back into view. Switching layouts keeps the current audio and maps the highlight to the corresponding words. Links remain navigable. Visible images are announced using their alt text when available.
+Footnote numbers, return links and section links stay inside the saved article in both layouts. The player skips footnotes by default. Open **Reading settings** (the sliders button) and turn on **Read footnotes** to hear each note once at its first reference. The voice says “Footnote:” before the note, then continues with the article. The setting is remembered in this browser and applies to **Save full audio** too.
+
+Press Play, select a word in the text, or drag the timeline to a new position. Seeking while paused stays paused. If you scroll away, select **Follow narration** to refresh the highlight, return to the spoken word and resume automatic scrolling. This also works while paused. Switching layouts keeps the current audio and maps the highlight to the corresponding words. Links remain navigable. Visible images are announced using their alt text when available.
 
 Bella, Michael, Nicole and Eric are local Kokoro English voices. On mixed-script pages, the bundled phonemizer approximates some non-Latin pronunciations. Language and pronunciation can be wrong. Each view supports up to 100,000 words. The browser remembers the voice, speed, appearance and reader text size. Pages in **Your archive** also keep their last listening position locally. Reopening one restores the view and word without autoplay. Choose **Start over** to return to the beginning.
 
@@ -69,7 +71,7 @@ Saved rendition manifests and audio/timing clips live in `data/speech` (`SPEECH_
 
 Configure `KOKORO_PYTHON` with a Python environment containing Kokoro, torch, numpy, soundfile, espeakng-loader and phonemizer; set `KOKORO_MODELS` to the local model directory containing `config.json`, `kokoro-v1_0.pth`, and the four voice `.pt` files under `voices/`. The server loads `.env` at startup. `POST /api/speech` accepts `{ "text": "…", "voice": "af_bella" }` (600-character maximum) and returns WAV audio as base64 plus Kokoro word timestamps. Timings are mapped to source words; unmatched tokens are left unhighlighted rather than assigned invented timing.
 
-Original-view reading uses an injected message bridge inside the opaque-origin sandbox; the parent never accesses the frame DOM. The bridge indexes visible text on load or view selection. Source scripts that later replace content may invalidate those ranges; toggling views rebuilds them. Highlighting uses the browser CSS Custom Highlight API. The curated voices are English voices.
+Original-view reading uses an injected message bridge inside the opaque-origin sandbox. The parent never accesses the frame DOM. The bridge indexes visible text on load or view selection and repairs ranges when the saved page replaces the spoken text. **Follow narration** also rebuilds the visible word ranges and synchronizes them with the audio clock. Highlighting uses the browser CSS Custom Highlight API. The curated voices are English voices.
 
 ### Working on narration
 
@@ -77,6 +79,7 @@ Original-view reading uses an injected message bridge inside the opaque-origin s
 - `web/playback.js` manages browser audio from a Play or seek gesture through the last clip. Pausing keeps the session alive, including while the next clip loads. A seek creates a new session.
 - `web/rendition.js` registers a page, text sequence and voice, fetches clips, and tracks full saves. Changing voice or page retires the old requests. The server continues any requested full save.
 - `web/reading.js` contains word mapping and timing helpers. Keep `readingSurface` self-contained because `server/replay.js` also embeds it in archived pages.
+- `web/footnotes.js` pairs references with note bodies and maps spoken words to the page. `server/reader.js` preserves those destinations through Reader extraction. Older Reader copies with local links are rebuilt from their saved HTML on demand.
 - `server/renditions.js` owns saved clips and generation priority. `server/speech.js` runs the speech worker.
 
 `server/assets.js` fingerprints supported assets under `web/` recursively. Use relative imports inside modules and stylesheets. Home and Studio HTML get the current revision at startup. The archive shell defers the sample gallery and reader images. The shell disables caching, while versioned assets support immutable caching and media byte ranges.
@@ -256,7 +259,8 @@ needed for reading.
 
 The floating player reads the current article/main content (or the body when no
 article is identified), with Kokoro voices, speed, pause/resume, word highlighting,
-click-to-read, and follow-reading controls. Ordinary links keep working. Use
+click-to-read, and follow-reading controls. Ordinary links keep working. The
+extension remembers its own **Reading settings** → **Read footnotes** choice. Use
 **Refresh text** after dynamic content changes; detected text/DOM changes stop
 playback so old word ranges are not read against a new page. Closing the player
 removes listeners and highlighting and stops audio. Navigating away stops reading.
