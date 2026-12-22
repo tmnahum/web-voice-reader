@@ -11,7 +11,8 @@ export function footnoteIndex(root, pageUrl) {
       if (name && !targets.has(name)) targets.set(name, el);
     }
   }
-  const source = pageUrl || root.baseURI;
+  // A live page may already be at a fragment or use a separate asset base.
+  const source = (pageUrl || root.ownerDocument?.URL || root.URL || root.baseURI).split('#')[0];
   const note = '[data-vs-footnote],div.footnote,aside.footnote,li.footnote,[role="doc-footnote"],[role="doc-endnote"],[data-component-name="FootnoteToDOM"]';
   const marked = '.footnote-anchor,.footnote-ref,.footnote-reference,[role="doc-noteref"],[data-footnote-ref],[data-vs-ref]';
   const back = '.footnote-number,.footnote-backref,.footnote-back-reference,.reversefootnote,[role="doc-backlink"],[data-footnote-backref],[data-vs-back]';

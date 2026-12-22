@@ -87,7 +87,8 @@ test('on-page player pauses, resumes, rejects stale speech, refreshes and cleans
   ui.getElementById('refresh').click();reply(clip);await flush();assert.equal(sources.length,1);
   w.document.querySelector('p').textContent='Changed text.';await flush();assert.equal(ui.getElementById('play').disabled,true);
   ui.getElementById('refresh').click();assert.equal(ui.getElementById('play').disabled,false);
-  w.document.querySelector('article').innerHTML='<p>Story.<a id="footnote-anchor-1" href="#footnote-1">1</a> End.</p><div class="footnote"><a id="footnote-1" href="#footnote-anchor-1">1</a><p>Extra detail.</p></div>';
+  w.history.replaceState(null,'','#section');
+  w.document.querySelector('article').innerHTML='<p>Story.<a id="footnote-anchor-1" href="https://example.com/#footnote-1">1</a> End.</p><div class="footnote"><a id="footnote-1" href="#footnote-anchor-1">1</a><p>Extra detail.</p></div>';
   await flush();
   ui.getElementById('refresh').click();
   await ui.getElementById('play').onclick();
