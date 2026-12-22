@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { voices } from './speech.js';
+import { disconnectSignal } from './work.js';
 
 export function validateEffects(body) {
   if (!Array.isArray(body?.words) || !body.words.length || body.words.length > 300) throw new Error('Enter some text (up to 600 characters).');
@@ -18,26 +20,44 @@ export function validateEffects(body) {
       settings[kind][key] = value[key];
     }
   }
+  if (!voices.includes(body.voice)) throw new Error('Choose an available voice.');
   return {words, settings, voice:body.voice};
 }
 
-export function renderEffects(input) {
-  return new Promise((resolve, reject) => {
+export function renderEffects(input, signal) {
+  return new Promise((resolve,reject) => {
+    signal?.throwIfAborted();
     const python = process.env.EFFECTS_PYTHON || fileURLToPath(new URL('../.venv-effects/bin/python', import.meta.url));
-    const child = spawn(python, [fileURLToPath(new URL('./effects-worker.py', import.meta.url))], {stdio:['pipe','pipe','pipe']});
-    let output = '', error = '';
-    const timer = setTimeout(() => { child.kill(); reject(new Error('Audio processing timed out.')); }, 30000);
-    child.stdout.on('data', data => { output += data; if (output.length > 20_000_000) child.kill(); });
-    child.stderr.on('data', data => { error = (error+data).slice(-2000); });
-    child.on('error', () => { clearTimeout(timer); reject(new Error('Effect processor unavailable. Install server/effects-requirements.txt in .venv-effects.')); });
-    child.stdin.on('error', () => {});
-    child.on('close', code => {
+    const child = spawn(python, [fileURLToPath(new URL('./effects-worker.py', import.meta.url))], {stdio:['pipe','pipe','inherit']});
+    let output = '', done = false;
+    function finish(error, result) {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort',cancel);
+      if (error) {
+        child.kill('SIGKILL');
+        reject(error);
+      } else resolve(result);
+    }
+    const cancel = () => finish(signal.reason);
+    const failed = () => finish(new Error('Audio processing failed. Please try again.'));
+    const timer = setTimeout(() => finish(new Error('Audio processing timed out.')),30_000);
+    signal?.addEventListener('abort',cancel,{once:true});
+    child.stdout.on('data', data => {
+      output += data;
+      if (output.length > 20_000_000) failed();
+    });
+    child.stdout.on('error',failed);
+    child.on('error', () => finish(Object.assign(new Error('Audio effects are temporarily unavailable.'),{status:503})));
+    child.stdin.on('error',failed);
+    child.on('close', code => {
+      if (done) return;
       try {
         const result = JSON.parse(output);
-        if (code || result.error) throw new Error(result.error || error || 'Audio processing failed.');
-        resolve(result);
-      } catch (e) { reject(new Error(e.message || 'Audio processing failed.')); }
+        if (code || result.error || !result.audio || !Array.isArray(result.words)) return failed();
+        finish(null,result);
+      } catch { failed(); }
     });
     child.stdin.end(JSON.stringify(input));
   });
@@ -50,13 +70,20 @@ export function installEffects(app, speech, render = renderEffects) {
     let input;
     try { input = validateEffects(req.body); }
     catch (error) { return res.status(400).json({error:error.message}); }
-    if (active >= 2) return res.status(429).json({error:'The studio is busy. Try again in a moment.'});
+    if (active >= 2) return res.set('Retry-After','5').status(429).json({error:'The studio is busy. Try again in a moment.'});
+    const signal = disconnectSignal(res);
     active++;
     try {
-      const source = await speech.generate({text:input.words.map(w => w.text).join(' '), voice:input.voice});
-      const processed = await render({...input, source});
+      const source = await speech.generate({text:input.words.map(w => w.text).join(' '), voice:input.voice},signal);
+      signal.throwIfAborted();
+      const processed = await render({...input, source},signal);
+      signal.throwIfAborted();
       res.set('Cache-Control','no-store').json({original:source, processed});
-    } catch (error) { res.status(422).json({error:error.message}); }
+    } catch (error) {
+      if (signal.aborted) return;
+      if ([429,503].includes(error.status)) res.set('Retry-After','5');
+      res.status(error.status || 422).json({error:error.message});
+    }
     finally { active--; }
   });
 }

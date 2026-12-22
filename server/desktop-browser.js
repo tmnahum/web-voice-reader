@@ -1,9 +1,11 @@
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {mkdir,readlink,unlink} from 'node:fs/promises';
-import {hostname} from 'node:os';
+import {mkdir,mkdtemp,readlink,rm,unlink} from 'node:fs/promises';
+import {hostname,tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {chromium} from 'playwright-core';
 import {normalizeUrl} from './fetch.js';
+import {logEvent} from './diagnostics.js';
 import net from 'node:net';
 
 const exec = promisify(execFile);
@@ -125,29 +127,40 @@ export function createDesktopPool({directory, createProxy, createDisplay, launch
       await previous;
       if (!session) return;
       await session.close().catch(() => {});
-      session.display.close();
-      await session.proxy.close();
-    })();
+      try {
+        session.display.close();
+        await session.proxy.close();
+      } finally {
+        if (session.temporary) await rm(session.temporary, {recursive:true, force:true, maxRetries:3});
+      }
+    })().catch(error => logEvent('browser.cleanup_failed',{code:error.code,errorType:error.name}));
     return closing;
   }
   return {
-    async acquire(origin, profileName) {
+    async acquire(origin, profileName, {ephemeral = false} = {}) {
       clearTimeout(timer);
       await closing;
-      if (current && (current.origin !== origin || current.page.isClosed())) await close();
-      if (current) return current;
+      if (current && (ephemeral || current.temporary || current.origin !== origin || current.page.isClosed() || current.proxy.exhausted)) await close();
+      if (current) { current.proxy.resetBudget?.(); return current; }
       const proxy = await createProxy();
-      let display;
+      let display, temporary;
       try {
         display = await createDisplay();
-        const session = await launch({profile:`${directory}/profiles/${profileName}`, proxy:proxy.url, display:display.display});
-        current = {...session, origin, proxy, display};
+        if (ephemeral) temporary = await mkdtemp(join(tmpdir(),'voicesite-capture-'));
+        const profile = temporary || `${directory}/profiles/${profileName}`;
+        const session = await launch({profile, proxy:proxy.url, display:display.display});
+        current = {...session, origin, proxy, display, temporary};
         return current;
-      } catch (error) {display?.close(); await proxy.close(); throw error;}
+      } catch (error) {
+        display?.close();
+        await proxy.close();
+        if (temporary) await rm(temporary,{recursive:true,force:true,maxRetries:3});
+        throw error;
+      }
     },
     async release(session) {
       if (session !== current) return;
-      if (session.page.isClosed()) return close();
+      if (session.temporary || session.page.isClosed()) return close();
       try {await session.page.goto('about:blank', {waitUntil:'domcontentloaded', timeout:3000});}
       catch {return close();}
       timer = setTimeout(() => {void close();}, idleMs);

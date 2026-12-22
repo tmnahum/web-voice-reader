@@ -1,14 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { createPlayer } from '../web/player.js';
 
-async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timings, status = 'complete'} = {}) {
-  const dom = new JSDOM(`<article id="reader">Title Hello world</article><iframe id="original"></iframe>${['play', 'follow-narration', 'generate-speech', 'toast', 'read-time', 'voice', 'speed-presets', 'speed', 'slower', 'faster'].map(id => `<button id="${id}"></button>`).join('')}`);
+async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, seekDuringRegistration, timings, chunks, status = 'complete'} = {}) {
+  const dom = new JSDOM(readFileSync(new URL('../web/index.html',import.meta.url),'utf8'));
+  const template = dom.window.document.getElementById('original-frame');
+  template.replaceWith(template.content);
+  dom.window.document.getElementById('viewer').hidden = false;
+  dom.window.document.getElementById('reader').hidden = false;
+  dom.window.document.getElementById('reader').textContent = 'Title Hello world';
   if (audioContext) dom.window.AudioContext = class { constructor() { return audioContext; } };
+  if (mediaSession) {
+    Object.defineProperty(dom.window.navigator,'mediaSession',{value:mediaSession});
+    dom.window.MediaMetadata = class { constructor(value) { Object.assign(this,value); } };
+    dom.window.document.getElementById('header-title').textContent = 'Seaside';
+  }
   const clips = [], frames = new Map(), requests = [];
   let finishRegistration;
   let frameId = 0;
+  const timers = new Set();
   dom.window.Element.prototype.getClientRects = () => [{}];
   dom.window.Range.prototype.getBoundingClientRect = () => ({top:300,bottom:320,width:40,height:20});
   dom.window.scrollBy = () => {};
@@ -32,14 +44,15 @@ async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timing
     }
     finish() { this.ended = true; this.pause(); queueMicrotask(() => this.onended?.()); }
   }
-  const rendition = {id:'test', status, chunks:[{start:0, ready:true}, {start:1, ready:true}]};
+  const rendition = {id:'test', status, chunks:chunks ?? [{start:0, ready:true}, {start:1, ready:true}]};
   const globals = {
     window:dom.window, document:dom.window.document, Audio,
     NodeFilter:dom.window.NodeFilter, CSS:{highlights:new Map()},
     getComputedStyle:dom.window.getComputedStyle.bind(dom.window),
     requestAnimationFrame:callback => { frames.set(++frameId, callback); return frameId; },
     cancelAnimationFrame:id => frames.delete(id),
-    setTimeout:() => 1, clearTimeout:() => {},
+    setTimeout:callback => { timers.add(callback); return callback; },
+    clearTimeout:callback => timers.delete(callback),
     fetch:async (url, options) => {
       const body = JSON.parse(options.body || '{}');
       requests.push({url, body});
@@ -57,7 +70,7 @@ async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timing
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
   }
   t.after(() => dom.window.close());
-  const player = createPlayer();
+  const player = createPlayer(undefined,saveProgress);
   player.setSnapshot('page');
   const original = dom.window.document.getElementById('original');
   original.dispatchEvent(new dom.window.Event('load'));
@@ -77,14 +90,28 @@ async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timing
   await flush();
   assert.equal(clips.length, 1);
   assert.equal(button.getAttribute('aria-label'), 'Pause reading');
-  return {player, clips, button, message, requests, frames, runFrame:() => { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); }, follow:dom.window.document.getElementById('follow-narration')};
+  return {
+    player, clips, button, message, requests, frames, timers,
+    follow:dom.window.document.getElementById('follow-narration'),
+    runFrame() {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      callbacks.forEach(callback => callback());
+    },
+    runTimer() {
+      const [callback] = timers;
+      timers.delete(callback);
+      return callback();
+    },
+  };
 }
 
 async function flush() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
 
 function assertPaused(button) {
-  assert.equal(button.textContent, '▶ Play');
-  assert.equal(button.getAttribute('aria-label'), 'Read aloud');
+  assert.equal(button.textContent.trim(), 'Play');
+  assert.equal(button.getAttribute('aria-label'), 'Play narration');
+  assert.equal(button.getAttribute('aria-busy'),'false');
 }
 
 test('external pause and resume synchronize the button and its next action', async t => {
@@ -102,6 +129,87 @@ test('external pause and resume synchronize the button and its next action', asy
   await button.onclick();
   assert.equal(clips[0].paused, true);
   assertPaused(button);
+});
+
+test('device media controls seek across clips, handle pause and release the page on navigation',async t => {
+  const actions = {};
+  const mediaSession = {
+    setActionHandler(action,handler) {
+      if (action === 'stop') throw new Error('unsupported');
+      actions[action] = handler;
+    },
+    setPositionState(value) { this.position = value; },
+  };
+  const {player,clips,button,requests} = await setup(t,{mediaSession});
+  assert.equal(mediaSession.metadata.title,'Seaside');
+  assert.match(mediaSession.metadata.artist,/Bella/);
+  assert.equal(mediaSession.playbackState,'playing');
+  assert.equal(mediaSession.position.duration,1 + 1/3);
+  actions.pause();
+  await flush();
+  assertPaused(button);
+  assert.equal(mediaSession.playbackState,'paused');
+  actions.seekto({seekTime:1.2});
+  assert.equal(clips.length,1);
+  actions.play();
+  await flush();
+  assert.equal(clips.length,2);
+  assert.equal(clips[1].paused,false);
+  assert.match(requests.at(-1).url,/chunks\/1$/);
+  document.getElementById('faster').click();
+  assert.equal(mediaSession.position.playbackRate,1.1);
+  actions.seekbackward({seekOffset:10});
+  await flush();
+  assert.match(requests.at(-1).url,/chunks\/0$/);
+  player.setSnapshot(null);
+  assert.equal(mediaSession.metadata,null);
+  assert.equal(mediaSession.playbackState,'none');
+  assert.equal(mediaSession.position,undefined);
+  assert.ok(Object.values(actions).every(action => action === null));
+});
+
+test('hidden tabs keep time and remember the next clip without animation frames',async t => {
+  const bookmarks = [];
+  const {clips,button} = await setup(t,{saveProgress:(id,point) => bookmarks.push({id,point})});
+  Object.defineProperty(document,'hidden',{value:true});
+  clips[0].finish();
+  await flush();
+  clips[1].currentTime = .6;
+  clips[1].ontimeupdate();
+  assert.equal(document.getElementById('seek').value,'1.6');
+  await button.onclick();
+  assert.deepEqual(bookmarks.at(-1),{id:'page',point:{view:'original',index:1,length:2}});
+});
+
+test('returning to a frozen page recovers the current word and one animation loop, respecting pause',async t => {
+  const timings = [{index:0,start:0,end:.5},{index:1,start:.5,end:1}];
+  const {clips,button,frames,requests,runFrame} = await setup(t,{timings});
+  const highlights = [];
+  document.getElementById('original').contentWindow.postMessage = data => {
+    if (data.type === 'highlight') highlights.push(data.index);
+  };
+  const before = requests.length;
+  frames.clear();
+  clips[0].currentTime = .75;
+  Object.defineProperty(document,'hidden',{value:false});
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  assert.deepEqual(highlights,[1]);
+  assert.equal(frames.size,1);
+  frames.clear();
+  clips[0].currentTime = .2;
+  window.dispatchEvent(new window.PageTransitionEvent('pageshow',{persisted:true}));
+  assert.equal(highlights.at(-1),0);
+  assert.equal(frames.size,1);
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  runFrame();
+  assert.equal(frames.size,1);
+  await button.onclick();
+  await flush();
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  assertPaused(button);
+  assert.equal(frames.size,0);
+  assert.equal(clips.length,1);
+  assert.equal(requests.length,before);
 });
 
 test('ending a chunk continues playback and ignores events from the old clip', async t => {
@@ -217,6 +325,23 @@ test('clicking a word starts generation while page registration is pending', asy
   assert.match(requests.at(-1).url, /chunks\/1$/);
 });
 
+test('a rounded media clock never highlights the word before a click',async t => {
+  const timings = [{index:0,start:0,end:2/3},{index:1,start:2/3,end:1}];
+  const {clips,message,runFrame} = await setup(t,{timings,chunks:[{start:0,ready:true}]});
+  const highlights = [];
+  document.getElementById('original').contentWindow.postMessage = data => {
+    if (data.type === 'highlight' && data.index >= 0) highlights.push(data.index);
+  };
+  message({type:'read',index:1});
+  await flush();
+  assert.equal(clips[1].currentTime,2/3);
+  clips[1].currentTime = .666666;
+  runFrame();
+  clips[1].currentTime = .7;
+  runFrame();
+  assert.deepEqual(highlights,[1]);
+});
+
 test('highlights follow the audio clock across jumps and gaps without repeating frames', async t => {
   const timings = [{index:0, start:0, end:.3}, {index:1, start:.4, end:.8}];
   const {clips, button, frames, runFrame} = await setup(t, {timings});
@@ -241,6 +366,7 @@ test('highlights follow the audio clock across jumps and gaps without repeating 
 test('playback failure leaves saved audio status intact', async t => {
   const {clips, button} = await setup(t);
   clips[0].onerror();
+  await flush();
   assertPaused(button);
   const save = document.getElementById('generate-speech');
   assert.equal(save.textContent, '✓ Audio saved');
@@ -272,6 +398,182 @@ test('automatic lookahead leaves full save optional, with independent progress a
   assert.equal(save.textContent, 'Saving 1/4');
   assert.equal(save.disabled, true);
   assert.equal(clips[0].paused, false);
+  assert.equal(button.textContent.trim(),'Pause');
   await button.onclick();
   assert.equal(save.textContent, 'Saving 1/4');
+});
+
+test('a delayed full save cannot replace the new voice or restart playback', async t => {
+  const {clips, button} = await setup(t, {status:'idle'});
+  const save = document.getElementById('generate-speech');
+  const voice = document.getElementById('voice');
+  const pending = Promise.withResolvers();
+  const request = globalThis.fetch;
+  globalThis.fetch = (url, options) => url.endsWith('/generate') ? pending.promise : request(url, options);
+
+  save.click();
+  await flush();
+  voice.value = 'am_eric';
+  voice.onchange();
+  await flush();
+  pending.resolve({ok:true, json:async () => ({id:'old', status:'complete'})});
+  await flush();
+  assert.equal(save.textContent, 'Save full audio');
+  assert.equal(clips.length, 2);
+  assert.equal(clips[0].paused, true);
+  assert.equal(clips[1].paused, false);
+  assert.equal(button.getAttribute('aria-label'), 'Pause reading');
+});
+
+test('leaving a page while the next clip loads retires its playback', async t => {
+  const {clips, player, frames, button} = await setup(t);
+  const pending = Promise.withResolvers();
+  globalThis.fetch = () => pending.promise;
+  clips[0].finish();
+  await flush();
+  player.setSnapshot('another-page');
+  pending.resolve({ok:true, json:async () => ({audio:'', words:[], duration:1})});
+  await flush();
+  assertPaused(button);
+  assert.equal(clips.length, 1);
+  assert.equal(frames.size, 0);
+});
+
+test('pause during a slow clip request is honored when the clip arrives', async t => {
+  const {clips, button, frames} = await setup(t);
+  const pending = Promise.withResolvers();
+  globalThis.fetch = () => pending.promise;
+  clips[0].finish();
+  await flush();
+  assert.equal(button.textContent.trim(),'Generating…');
+  assert.equal(button.getAttribute('aria-busy'),'true');
+  assert.match(button.getAttribute('aria-label'),/Generating.*Pause/);
+  assert.equal(button.disabled,false);
+  await button.onclick();
+  assertPaused(button);
+  await button.onclick();
+  assert.equal(button.textContent.trim(),'Generating…');
+  await button.onclick();
+  pending.resolve({ok:true, json:async () => ({audio:'', words:[], duration:1})});
+  await flush();
+  assertPaused(button);
+  assert.equal(clips[1].paused, true);
+  assert.equal(frames.size, 0);
+  await button.onclick();
+  assert.equal(clips[1].paused, false);
+  assert.equal(button.textContent.trim(),'Pause');
+  assert.equal(button.getAttribute('aria-busy'),'false');
+});
+
+test('late polling cannot undo a save and polling stops at completion', async t => {
+  const {runTimer, timers} = await setup(t, {status:'idle'});
+  const save = document.getElementById('generate-speech');
+  const stale = Promise.withResolvers();
+  const response = status => ({
+    ok:true,
+    json:async () => ({
+      id:'test', status, fullGeneration:true, ready:1, total:2, chunks:[{start:0}, {start:1}],
+    }),
+  });
+
+  globalThis.fetch = () => stale.promise;
+  const oldPoll = runTimer();
+  globalThis.fetch = async url => response(url.endsWith('/generate') ? 'generating' : 'complete');
+  await save.onclick();
+  stale.resolve(response('idle'));
+  await oldPoll;
+  assert.equal(save.textContent, 'Saving 1/2');
+  assert.equal(timers.size, 1);
+  await runTimer();
+  assert.equal(save.textContent, '✓ Audio saved');
+  assert.equal(timers.size, 0);
+});
+
+test('a full save re-registers a missing rendition once without interrupting playback',async t => {
+  const {clips,requests} = await setup(t,{status:'idle'});
+  const send = globalThis.fetch;
+  const save = document.getElementById('generate-speech');
+  const attempts = [];
+  globalThis.fetch = (url,options) => {
+    attempts.push(url);
+    if (!url.endsWith('/generate')) return send(url,options);
+    if (attempts.length === 1) return {ok:false,status:404,json:async () => ({error:'Saved speech not found.'})};
+    return {ok:true,json:async () => ({id:'test',status:'complete',chunks:[{start:0},{start:1}]})};
+  };
+  await save.onclick();
+  assert.deepEqual(attempts,['/api/speech-renditions/test/generate','/api/snapshots/page/speech-renditions','/api/speech-renditions/test/generate']);
+  assert.equal(requests.at(-1).body.view,'original');
+  assert.equal(save.textContent,'✓ Audio saved');
+  assert.equal(clips.length,1);
+  assert.equal(clips[0].paused,false);
+});
+
+test('a missing rendition is registered again at the next clip without losing playback', async t => {
+  const {button,clips,requests} = await setup(t);
+  const send = globalThis.fetch;
+  let lost = true;
+  globalThis.fetch = (url,options) => {
+    if (lost && url.endsWith('/chunks/1')) {
+      lost = false;
+      return {ok:false,status:404,json:async () => ({error:'Saved speech not found.'})};
+    }
+    return send(url,options);
+  };
+  clips[0].finish();
+  await flush();
+  assert.equal(requests.at(-2).body.playbackWord,1);
+  assert.equal(clips.length,2);
+  assert.equal(clips[1].paused,false);
+  assert.equal(button.getAttribute('aria-label'),'Pause reading');
+});
+
+test('temporary speech overload respects retry and leaving cancels a pending retry',async t => {
+  const {clips,player,runTimer,timers,message} = await setup(t);
+  const send = globalThis.fetch;
+  let delayed = 0;
+  globalThis.fetch = (url,options) => {
+    if (url.endsWith('/chunks/1') && ++delayed !== 2) {
+      return {ok:false,status:429,headers:{get:()=> '5'},json:async () => ({error:'Busy'})};
+    }
+    return send(url,options);
+  };
+  clips[0].finish();
+  await flush();
+  assert.equal(delayed,1);
+  assert.equal(timers.size,1);
+  runTimer();
+  await flush();
+  assert.equal(delayed,2);
+  assert.equal(clips.length,2);
+  message({type:'read',index:1});
+  await flush();
+  assert.equal(delayed,3);
+  assert.equal(timers.size,1);
+  player.setSnapshot(null);
+  await flush();
+  assert.equal(timers.size,0);
+  assert.equal(clips.length,2);
+});
+
+test('paused seeking changes position without starting a clip and active seeking resumes immediately',async t => {
+  const {button,clips} = await setup(t);
+  const seek = document.getElementById('seek');
+  const move = fraction => {
+    seek.value = Number(seek.max)*fraction;
+    seek.oninput();
+    seek.onchange();
+  };
+  await button.onclick();
+  move(.5);
+  await flush();
+  assertPaused(button);
+  assert.equal(clips.length,1);
+  button.click();
+  await flush();
+  assert.ok(Math.abs(clips[1].currentTime - 2/3) < .01);
+  move(.25);
+  await flush();
+  assert.equal(clips[1].paused,true);
+  assert.ok(!clips[2].paused);
+  assert.ok(Math.abs(clips[2].currentTime - 1/3) < .01);
 });

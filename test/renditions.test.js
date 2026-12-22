@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { speechFixture, tone } from './audio-fixture.js';
 import { createRenditions } from '../server/renditions.js';
 
 const words = Array.from({length:160}, (_,i) => ({text:`word${i}.`,sentence:Math.floor(i/10)}));
 const input = {voice:'af_bella',view:'reader',words};
-const result = {audio:'UklGRg==',words:[{index:0,start:.1,end:.4}],duration:.5};
+const result = tone({text:'Hello'},.5);
 async function until(check) {
   for (let i=0;i<100;i++) { if (check()) return; await new Promise(r=>setTimeout(r,5)); }
   assert.fail('Generation did not reach the expected state');
@@ -95,4 +96,120 @@ test('click-to-read advertises saving, promotes the clicked chunk and its succes
     assert.equal(cached.status,'idle');
     assert.equal(calls.length,1);
   } finally {manager.close(); releases.forEach(r=>r()); f.cleanup();}
+});
+
+for (const scenario of ['aged lookahead','a full queue']) {
+  test(`clicking ahead during a full save gets the next worker slot even with ${scenario}`, async t => {
+    const f = fixture();
+    const {speech,started,finish} = speechFixture({capacity:scenario === 'a full queue' ? 2 : 12});
+    const manager = createRenditions({directory:f.directory,speech,resume:false});
+    t.after(() => { manager.close(); speech.close(); f.cleanup(); });
+    const job = manager.ensure('snapshot',input);
+    const last = job.total - 1;
+    assert.ok(last > 2);
+    manager.generate(job.id);
+    manager.prioritize(job.id,0);
+    if (scenario === 'aged lookahead') {
+      const later = Date.now() + 32_000;
+      t.mock.method(Date,'now',() => later);
+    }
+    manager.prioritize(job.id,last);
+    assert.equal(started.length,1);
+    finish(result);
+    await until(() => started.length === 2);
+    assert.equal(started[1].text.split(' ')[0],words[job.chunks[last].start].text);
+    // The full save must still finish, including any displaced lookahead.
+    for (let i = 1; i < job.total; i++) {
+      await until(() => started.length === i + 1);
+      finish(result);
+    }
+    await until(() => manager.status(job.id).status === 'complete');
+    assert.equal(started.length,job.total);
+    assert.equal(new Set(started.map(job => job.text)).size,job.total);
+  });
+}
+
+test('rapid seeks release abandoned playback priority without displacing another reader',async t => {
+  const f = fixture();
+  const {speech,started,finish} = speechFixture({capacity:1});
+  const manager = createRenditions({directory:f.directory,speech,resume:false});
+  t.after(() => { manager.close(); speech.close(); f.cleanup(); });
+  const job = manager.ensure('snapshot',input);
+  const last = job.total - 1;
+  const first = manager.chunk(job.id,0);
+  manager.prioritize(job.id,1);
+  const a = new AbortController(), b = new AbortController();
+  const readers = [a,b].map(({signal}) => manager.chunk(job.id,1,{signal}));
+  a.abort();
+  manager.prioritize(job.id,last);
+  await assert.rejects(manager.chunk(job.id,last),{status:429});
+  assert.equal(started.length,1);
+  b.abort();
+  manager.prioritize(job.id,last);
+  await Promise.all(readers.map(pending => assert.rejects(pending,{status:429})));
+  const latest = manager.chunk(job.id,last);
+  finish(result);
+  await first;
+  assert.ok(started[1].text.endsWith(words.at(-1).text));
+  finish(result);
+  await latest;
+  assert.equal(manager.status(job.id).ready,2);
+});
+
+test('an interrupted clip and damaged legacy metadata do not prevent loading or repairing a page',async () => {
+  const {readFileSync,readdirSync,writeFileSync} = await import('node:fs');
+  const f = fixture();
+  let calls = 0;
+  const speech = {generate:async () => { calls++; return result; }};
+  let manager = createRenditions({directory:f.directory,speech,resume:false});
+  try {
+    const job = manager.ensure('repair',input);
+    await manager.chunk(job.id,0);
+    const clips = join(f.directory,'clips');
+    writeFileSync(join(clips,readdirSync(clips)[0]),'{');
+    writeFileSync(join(f.directory,'renditions','f'.repeat(64)+'.json'),'broken');
+    manager.close();
+    manager = createRenditions({directory:f.directory,speech});
+    assert.equal(manager.status(job.id).ready,0);
+    assert.deepEqual(await manager.chunk(job.id,0),result);
+    assert.equal(calls,2);
+    assert.equal(manager.status(job.id).ready,1);
+    for (const audio of ['invalid',result.audio.slice(0,-4)]) {
+      writeFileSync(join(clips,readdirSync(clips)[0]),JSON.stringify({...result,audio}));
+      assert.deepEqual(await manager.chunk(job.id,0),result);
+    }
+    assert.equal(calls,4);
+    manager.close();
+    const path = join(clips,readdirSync(clips)[0]);
+    writeFileSync(path,readFileSync(path,'utf8').slice(0,-10));
+    manager = createRenditions({directory:f.directory,speech});
+    assert.equal(manager.status(job.id).ready,0);
+    assert.deepEqual(await manager.chunk(job.id,0),result);
+    assert.equal(calls,5);
+    assert.throws(() => manager.status('f'.repeat(64)),{status:404});
+    manager.close();
+    writeFileSync(join(f.directory,'renditions',job.id+'.json'),'{');
+    manager = createRenditions({directory:f.directory,speech});
+    assert.equal(manager.ensure('repair',input).ready,1);
+  } finally { manager.close();f.cleanup(); }
+});
+
+test('full generation is bounded, idempotent and recoverable after shutdown during inference',async () => {
+  const f = fixture(), gate = Promise.withResolvers();
+  const manager = createRenditions({directory:f.directory,capacity:1,speech:{generate:() => gate.promise}});
+  try {
+    const job = manager.ensure('first',input);
+    const other = manager.ensure('second',input);
+    assert.ok(manager.generate(job.id).fullGeneration);
+    assert.ok(manager.generate(job.id).fullGeneration);
+    assert.throws(() => manager.generate(other.id),{status:429});
+    manager.close();
+    gate.reject(new Error('Worker stopped'));
+    await new Promise(resolve => setImmediate(resolve));
+    const restarted = createRenditions({directory:f.directory,speech:{generate:async()=>result}});
+    try {
+      await until(() => restarted.status(job.id).status === 'complete');
+      assert.equal(restarted.status(other.id).fullGeneration,false);
+    } finally { restarted.close(); }
+  } finally { manager.close();f.cleanup(); }
 });

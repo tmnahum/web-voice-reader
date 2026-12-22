@@ -1,6 +1,8 @@
 // The remote browser is rendered as pixels; source scripts never run in this view.
-export function verifyCapture(id) {
+export function verifyCapture(id, signal) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const lifetime = new AbortController();
     const dialog = document.createElement('dialog');
     dialog.className = 'verification-dialog';
     dialog.setAttribute('aria-labelledby', 'verification-heading');
@@ -23,7 +25,7 @@ export function verifyCapture(id) {
     const previousTitle = document.title;
     document.title = 'Verification needed — Voicesite';
     async function request(path, options) {
-      const response = await fetch(path, options);
+      const response = await fetch(path, {...options, signal:lifetime.signal});
       if (!response.ok) {
         const result = await response.json();
         const error = new Error(result.error || 'Verification request failed.');
@@ -35,15 +37,19 @@ export function verifyCapture(id) {
     function finish(error) {
       if (done) return;
       done = true; clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      lifetime.abort();
       if (imageUrl) URL.revokeObjectURL(imageUrl);
       dialog.close(); dialog.remove(); document.title = previousTitle;
       if (error) reject(error); else resolve();
     }
     const post = (path, body) => request(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-    async function cancel() {
-      void post(`${base}/cancel`, {}).catch(() => {});
-      finish(new Error('Capture cancelled.'));
+    function cancel() {
+      if (done) return;
+      if (id) void fetch(`${base}/cancel`, {method:'POST',keepalive:true}).catch(() => {});
+      finish(new DOMException('Capture cancelled.', 'AbortError'));
     }
+    signal?.addEventListener('abort', cancel, {once:true});
     dialog.querySelector('[data-cancel]').onclick = cancel;
     dialog.addEventListener('cancel', event => { event.preventDefault(); void cancel(); });
     dialog.querySelector('[data-capture]').onclick = async () => {
@@ -82,10 +88,14 @@ export function verifyCapture(id) {
     }
     login.onsubmit = async event => {
       event.preventDefault();
+      const submit = login.querySelector('button');
+      submit.disabled = true;
       try {
         await post('/api/admin/login', {password:login.querySelector('input').value});
-        login.reset(); void poll();
+        if (id) void poll();
+        else finish();
       } catch (error) { status.textContent = error.message; }
+      finally { login.reset(); submit.disabled = false; }
     };
     // Serialize press/release events. Coalesce only unsent pointer movement.
     const actions = [];
@@ -141,6 +151,11 @@ export function verifyCapture(id) {
       const field = event.target.querySelector('input');
       void input({type:'text',text:field.value}); field.value = '';
     };
-    void poll();
+    if (id) void poll();
+    else {
+      login.hidden = false;
+      status.textContent = 'Sign in as an administrator to open an interactive browser. Use Automatic capture for a public page.';
+      login.querySelector('input').focus();
+    }
   });
 }

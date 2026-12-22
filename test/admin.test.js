@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { JSDOM } from 'jsdom';
+import { appFixture } from './web-fixture.js';
 import { createApp } from '../server/index.js';
 import { createStore } from '../server/store.js';
 
@@ -46,26 +45,24 @@ test('unconfigured admin access fails closed', async t => {
 });
 
 test('home uses browser-local history; capture persists it without adding shared views', async () => {
-  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  const script = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
   const key = 'voicesite.recentlyArchived.v1';
   const doc = {id:'saved-1', url:'https://example.com/', finalUrl:'https://example.com/', title:'My saved page', wordCount:100, capturedAt:new Date().toISOString(), assets:{saved:0}, readerHtml:'<p>Saved</p>'};
-  const dom = new JSDOM(html, {url:'http://localhost/', runScripts:'outside-only'});
   const requests = [];
-  dom.window.fetch = async path => { requests.push(path); return {ok:true, json:async () => path.startsWith('/api/snapshots?') ? [doc] : doc}; };
+  const dom = appFixture({fetch:async path => {
+    requests.push(path);
+    return {ok:true, json:async () => path.startsWith('/api/snapshots?') ? [doc] : doc};
+  }});
   try {
-    // Isolate archive behavior from speech playback and favicon rendering.
-    dom.window.setFavicon = () => {};
-    dom.window.eval(script.replace(/^import .*;$/gm, '') .replace('const player = createPlayer();', 'const player = {reset() {}, setMode() {}};'));
     assert.deepEqual(requests, []);
     assert.equal(dom.window.document.getElementById('archive-count').textContent, '0');
     await dom.window.eval("saveUrl('https://example.com/')");
+    assert.equal(dom.window.document.getElementById('viewer').hidden, false);
     assert.equal(JSON.parse(dom.window.localStorage.getItem(key))[0].id, doc.id);
     dom.window.eval("navigate('/')");
     assert.equal(dom.window.document.querySelector('#archive-list h3').textContent, doc.title);
     dom.window.localStorage.removeItem(key);
-    dom.window.eval("navigate('/archive/shared-id')");
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await dom.window.navigate('/archive/shared-id');
+    assert.equal(dom.window.document.getElementById('viewer').hidden, false);
     assert.equal(dom.window.localStorage.getItem(key), null);
     dom.window.eval("navigate('/')");
     assert.equal(dom.window.document.getElementById('archive-count').textContent, '0');

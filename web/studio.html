@@ -1,23 +1,113 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Effect Studio — Voicesite</title><link rel="icon" type="image/png" href="/favicon.png"><link rel="stylesheet" href="/studio.css"><script type="module" src="/studio.js"></script></head>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Effect Studio — Voicesite</title>
+  <meta name="description" content="Try the Voicesite reading voices with a short script. Adjust pitch, volume, timing and echo, then compare the two recordings.">
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="preload" href="/fonts/dm-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/newsreader.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/newsreader-italic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/base.css">
+  <link rel="stylesheet" href="/studio.css">
+  <link rel="modulepreload" href="/common.js">
+  <link rel="modulepreload" href="/studio-text.js">
+  <link rel="modulepreload" href="/reading.js">
+  <script type="module" src="/studio.js"></script>
+</head>
 <body>
-<header><a class="brand" href="/"><img src="/favicon.svg" width="28" height="28" alt="" style="vertical-align:middle"> voicesite<span>.</span></a><span class="lab-label">THE LISTENING ROOM <span class="pulse"></span></span></header>
-<main>
-<div class="intro"><div><div class="eyebrow">WORDS HAVE A WAY OF SOUNDING.</div><h1>Effect <em>Studio.</em></h1><p>A little emphasis changes everything.<br>Shape the voice, then hear the difference.</p></div><div class="intro-note"><span>01 — WRITE</span><span>02 — SHAPE</span><span>03 — LISTEN</span></div></div>
-<div class="workspace">
-<section class="paper editor-panel"><div class="panel-heading"><h2>Your script</h2><span id="count">0 / 600</span></div>
-<div class="toolbar" role="group" aria-label="Mark selected text"><button data-mark="italic" title="Mark selection as italic"><i>I</i> Italics</button><button data-mark="caps">AA Caps</button><button data-mark="link">↗ Link</button><button id="example">Load example</button></div>
-<label class="sr-only" for="script">Script text</label><textarea id="script" spellcheck="false">I said *that* one, not the other one. This is REALLY important. You can find the details in [the full story]. A *small change* can make a big difference.</textarea>
-<p class="hint">Select words and mark them above, or type <code>*italics*</code>, <code>CAPS</code>, and <code>[links]</code>. Paste your own text to experiment.</p>
-<div class="preview-label">READING PREVIEW <span>Click a word to seek after rendering</span></div><div id="reading" aria-label="Reading preview"></div>
-<div class="legend"><span class="italic-dot">● Emphasis</span><span class="caps-dot">● Intensity</span><span class="link-dot">● Reference</span></div>
-</section>
-<section class="paper settings-panel"><div class="panel-heading"><h2>Shape the delivery</h2><button id="reset">Reset</button></div><div class="presets" role="group" aria-label="Effect presets"><button data-preset="gentle" aria-pressed="true">Gentle</button><button data-preset="expressive" aria-pressed="false">Expressive</button><button data-preset="obvious" aria-pressed="false">Obvious</button></div><div id="effects"></div><p class="hint">Overlapping marks combine pitch and volume, within safe limits. The longest duration and strongest echo win.</p></section>
-</div>
-<section class="paper listening"><div class="listen-heading"><div><div class="eyebrow">THE MOMENT OF TRUTH</div><h2>Listen to the difference.</h2></div><div class="generate-controls"><label>Voice <select id="voice"><option value="af_bella">Bella</option><option value="am_michael">Michael</option><option value="af_nicole">Nicole</option><option value="am_eric">Eric</option></select></label><button id="render" class="primary">Render comparison <span>→</span></button></div></div>
-<p id="status" role="status" aria-live="polite">Your first experiment is ready to render.</p>
-<div class="players"><div class="player"><div class="player-label"><strong>A <span>Original</span></strong><span id="original-duration">Untouched delivery</span></div><audio id="original-audio" controls preload="metadata"></audio><a id="original-download" hidden download="voicesite-original.wav">Download original ↗</a></div><div class="player processed"><div class="player-label"><strong>B <span>With effects</span></strong><span id="processed-duration">Your interpretation</span></div><audio id="processed-audio" controls preload="metadata"></audio><a id="processed-download" hidden download="voicesite-effects.wav">Download effects ↗</a></div></div>
-<div class="listen-footer"><label>Listen at <select id="speed"><option value=".75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><span>Word highlighting follows each version’s timing.</span><button id="save-settings">Export settings</button></div>
-</section>
-<footer>A workbench for finding the right voice.<span>Effect settings apply to this studio only.</span></footer>
-</main></body></html>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="header-inner wrap">
+    <a class="brand" href="/" aria-label="Voicesite home"><img src="/favicon.svg" alt="" width="36" height="36"><span>voicesite<b>.</b></span></a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="/#archive" title="Your archive"><svg class="icon" aria-hidden="true"><use href="/icons.svg#library"/></svg><span>Your archive</span></a>
+      <a href="/effect-studio" aria-current="page" title="Effect Studio"><svg class="icon" aria-hidden="true"><use href="/icons.svg#studio"/></svg><span>Effect Studio</span></a>
+      <div class="nav-tools">
+        <button class="icon-button" id="studio-help" aria-label="How Effect Studio works" title="How Effect Studio works"><svg class="icon" aria-hidden="true"><use href="/icons.svg#help"/></svg></button>
+        <button class="theme-toggle" data-theme aria-label="Dark mode" aria-pressed="false" title="Turn on dark mode">
+          <svg class="icon theme-moon" aria-hidden="true"><use href="/icons.svg#moon"/></svg>
+          <svg class="icon theme-sun" aria-hidden="true"><use href="/icons.svg#sun"/></svg>
+        </button>
+      </div>
+    </nav>
+  </div>
+</header>
+<main class="wrap" id="main" tabindex="-1">
+  <noscript><p>Enable JavaScript to edit voice effects and render recordings.</p></noscript>
+  <div class="intro">
+    <h1>Effect <em>Studio</em></h1>
+    <p>Try an English voice, fine-tune its delivery and compare the recordings.</p>
+  </div>
+  <div class="workspace">
+    <div class="editor-column">
+      <section class="paper editor-panel" aria-labelledby="editor-title">
+        <div class="panel-heading">
+          <h2 id="editor-title">Your script</h2>
+          <span id="count">0 / 600</span>
+        </div>
+        <div class="editor">
+          <div class="toolbar" role="group" aria-label="Mark selected text">
+            <button data-mark="italic" title="Mark selection as italic"><i>I</i> Italics</button>
+            <button data-mark="caps" title="Capitalize selection"><strong>Aa</strong> Caps</button>
+            <button data-mark="link" title="Mark selection as a link"><svg class="icon" aria-hidden="true"><use href="/icons.svg#link"/></svg> Link</button>
+            <button id="example">Load example</button>
+          </div>
+          <label class="sr-only" for="script">Script text</label>
+          <textarea id="script" spellcheck="true" aria-describedby="count script-hint" placeholder="Type or paste a short passage…">There’s a *small bookshop* at the end of my street. Most days I walk right past it. But today, a handwritten sign in the window said, “Come in. We saved the BEST one for you.” You can read [the full story] here.</textarea>
+        </div>
+        <p class="hint" id="script-hint">Select words to mark them, or type <code>*italics*</code>, <code>CAPS</code> and <code>[links]</code>.</p>
+        <div class="generate-controls">
+          <label>Voice <select id="voice"><option value="af_bella">Bella</option><option value="am_michael">Michael</option><option value="af_nicole">Nicole</option><option value="am_eric">Eric</option></select></label>
+          <button id="render" class="button primary" disabled><svg class="icon" aria-hidden="true"><use href="/icons.svg#studio"/></svg><span>Render comparison</span></button>
+        </div>
+        <p id="status" role="status">Your script and settings are saved in this browser.</p>
+      </section>
+
+      <section class="paper preview" aria-labelledby="preview-title">
+        <div class="panel-heading"><h2 id="preview-title">Reading preview</h2></div>
+        <div id="reading" role="group" aria-label="Reading preview"></div>
+        <p class="hint" id="seek-hint">After rendering, choose a word to listen from that point.</p>
+        <div id="comparison" hidden>
+          <div class="players">
+            <div class="player">
+              <div class="player-label"><h3>Original</h3><span id="original-duration"></span></div>
+              <audio id="original-audio" aria-label="Original recording" controls preload="metadata"></audio>
+              <a id="original-download" download="voicesite-original.wav">Download original</a>
+            </div>
+            <div class="player">
+              <div class="player-label"><h3>With effects</h3><span id="processed-duration"></span></div>
+              <audio id="processed-audio" aria-label="Recording with effects" controls preload="metadata"></audio>
+              <a id="processed-download" download="voicesite-effects.wav">Download effects</a>
+            </div>
+          </div>
+          <label>Listen at <select id="speed"><option value=".75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+        </div>
+      </section>
+    </div>
+    <section class="paper settings-panel" aria-labelledby="effects-title">
+      <div class="panel-heading"><h2 id="effects-title">Voice effects</h2><button id="reset" class="inline-link"><svg class="icon" aria-hidden="true"><use href="/icons.svg#refresh"/></svg> Reset</button></div>
+      <div class="presets" role="group" aria-label="Effect presets">
+        <button data-preset="gentle" aria-pressed="true">Gentle</button>
+        <button data-preset="expressive" aria-pressed="false">Expressive</button>
+        <button data-preset="obvious" aria-pressed="false">Obvious</button>
+      </div>
+      <div id="effects"></div>
+      <div class="settings-footer"><p class="hint">These effects apply only in the studio.</p><button id="save-settings" class="inline-link">Export settings</button></div>
+    </section>
+  </div>
+  <footer><a href="/">Voicesite</a><nav aria-label="Footer"><a href="/">Save a page</a><a href="/#archive">Your archive</a></nav></footer>
+</main>
+<dialog id="help" aria-labelledby="help-title">
+  <div class="dialog-heading"><h2 id="help-title">Using the studio</h2><button class="icon-button" aria-label="Close help" data-close><svg class="icon" aria-hidden="true"><use href="/icons.svg#close"/></svg></button></div>
+  <h3>Mark a passage</h3>
+  <p>Enter up to 600 spoken characters. Select words, then choose Italics, Caps or Link. Give each kind of mark a different sound using the sliders.</p>
+  <h3>Mix the effects</h3>
+  <p>Pitch and volume add together. If marks overlap, the longest duration and strongest echo apply. Disable a group to hear the difference.</p>
+  <h3>Compare and download</h3>
+  <p>Render sends the script to Voicesite for voice processing. Compare both recordings, select words to seek and download the audio as WAV files. Your script and settings stay in this browser between visits.</p>
+  <button class="button primary" data-close>Got it</button>
+</dialog>
+</body>
+</html>

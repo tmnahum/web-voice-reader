@@ -75,7 +75,7 @@ test('image API requires a saved snapshot, blocks cross-origin calls, and return
   const {createApp} = await import('../server/index.js');
   const {createStore} = await import('../server/store.js');
   const store=createStore(':memory:');
-  const doc=store.save({url:'https://example.com/',capturedAt:new Date().toISOString(),originalHtml:'<p>Page</p>',readerHtml:'<p>Page</p>'});
+  const doc=store.save({url:'https://example.com/',capturedAt:new Date().toISOString(),originalHtml:'<p>Page</p><img src="tree.png">',readerHtml:'<p>Page</p>'});
   const calls=[];
   const server=createApp({store,imageReading:{read:async (...args)=>{calls.push(args);return {kind:'caption',text:'A tree.'};}}}).listen(0,'127.0.0.1');
   await new Promise(resolve=>server.once('listening',resolve));
@@ -87,7 +87,26 @@ test('image API requires a saved snapshot, blocks cross-origin calls, and return
     assert.deepEqual(await (await fetch(`${url}/api/snapshots/${doc.id}/image-reading`,options)).json(),{kind:'caption',text:'A tree.'});
     assert.deepEqual(calls,[[doc.id,'https://example.com/tree.png']]);
     const original=await (await fetch(`${url}/snapshots/${doc.id}/original`)).text();
-    assert.match(original,/surface.images\(\)/);
-    assert.match(original,/surface.build\(event.data.imageText\)/);
+    const dom = new JSDOM(original,{runScripts:'outside-only',url});
+    try {
+      const w = dom.window, replies = [];
+      w.postMessage = data => replies.push(data);
+      w.Element.prototype.getClientRects = () => w.innerWidth ? [{}] : [];
+      w.eval(w.document.querySelector('script').textContent);
+      const send = data => w.dispatchEvent(new w.MessageEvent('message',{source:w.parent,data:{voicesite:true,...data}}));
+      send({type:'images',token:1});
+      assert.deepEqual([...replies.at(-1).urls],['tree.png']);
+      w.innerWidth = 0;
+      send({type:'build',token:2});
+      send({type:'build',token:3,imageText:{'tree.png':{kind:'caption',text:'A tree.'}}});
+      assert.ok(!replies.some(data => data.type === 'words'));
+      w.innerWidth = 800;
+      w.dispatchEvent(new w.Event('resize'));
+      w.dispatchEvent(new w.Event('resize'));
+      const updates = replies.filter(data => data.type === 'words');
+      assert.equal(updates.length,1);
+      assert.equal(updates[0].token,3);
+      assert.equal(updates[0].words.map(word => word.text).join(' '),'Page Image: A tree.');
+    } finally { dom.window.close(); }
   } finally {server.closeAllConnections();await new Promise(resolve=>server.close(resolve));store.close();}
 });

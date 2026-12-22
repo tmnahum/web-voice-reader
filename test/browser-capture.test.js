@@ -136,6 +136,8 @@ test('manual verification retains the same browser, saves state, resumes once, a
   await assert.rejects(firstCapture, error => { verificationId = error.verificationId; return !!verificationId; });
   assert.equal((await concurrent).verificationId,verificationId);
   assert.equal(browser.has('https://example.com/article'),true);
+  assert.equal(browser.has('https://example.com/article',false),false);
+  await assert.rejects(browser('https://example.com/article',Infinity,{interactive:false}),error => !error.verificationId && /already in progress/.test(error.message));
   await assert.rejects(browser('https://another.example/'), /already in progress/);
   await assert.rejects(browser('https://example.com/article'), error => error.verificationId === verificationId);
   const entry = manager.get(verificationId);

@@ -1,147 +1,174 @@
-import {allowedPageRequest} from './extension-origin.js';
-import {archiveTheme} from './archive-theme.js';
-import { archiveLinks } from '../web/archive-links.js';
-import {closeCaptureBrowser} from './browser-capture.js';
-import { installVerification } from './browser-verification.js';
-import { captureDiagnostics } from './diagnostics.js';
-import { installEffects } from './effects.js';
-import { loadFavicons } from './favicons.js';
-import express from 'express';
-import { createRenditions, installRenditions } from './renditions.js';
-import { createSpeech } from './speech.js';
-import { readingSurface } from '../web/reading.js';
 import { loadEnvFile } from 'node:process';
-try { loadEnvFile(); } catch {}
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { readFileSync } from 'node:fs';
-import { createHash, randomBytes } from 'node:crypto';
-import { capture } from './capture.js';
-import { normalizeUrl } from './fetch.js';
-import { createStore } from './store.js';
+import compression from 'compression';
+import express from 'express';
 import { installAdmin } from './admin.js';
+import { installAssets } from './assets.js';
+import { closeCaptureBrowser } from './browser-capture.js';
+import { installVerification } from './browser-verification.js';
+import { createCaptureProcessor } from './capture-pool.js';
+import { installCapture } from './capture-service.js';
+import { logEvent } from './diagnostics.js';
+import { installEffects } from './effects.js';
+import { allowedPageRequest } from './extension-origin.js';
+import { normalizeUrl } from './fetch.js';
+import { createRenditions, installRenditions } from './renditions.js';
+import { installReplay } from './replay.js';
+import { createSpeech } from './speech.js';
+import { createStore } from './store.js';
+import { createBudget, createCaptureQueue, disconnectSignal } from './work.js';
 
-export function createApp({verificationManager, store = createStore(process.env.ARCHIVE_DB || 'data/archive.sqlite3'), capturePage = capture, faviconLoader = loadFavicons, adminPassword = process.env.ADMIN_PASSWORD, speech = createSpeech(), speechDirectory, resumeSpeech = false, imageReading} = {}) {
+try { loadEnvFile(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+
+export function createApp({
+  verificationManager, store = createStore(process.env.ARCHIVE_DB || 'data/archive.sqlite3'),
+  capturePage, captureLimits, faviconLoader, adminPassword = process.env.ADMIN_PASSWORD,
+  speech = createSpeech(), speechDirectory, resumeSpeech = false, imageReading, renderEffects,
+  trustedProxies = process.env.TRUSTED_PROXIES,
+} = {}) {
   const app = express();
   app.disable('x-powered-by');
-  app.use('/api/snapshots/:id/speech-renditions', express.json({limit: '8mb'}));
-  app.use('/api/snapshots/:id/image-reading', express.json({limit:'8mb'}));
-  app.use('/api/effect-studio/render', express.json({limit:'64kb'}));
-  app.use(express.json({limit: '16kb'}));
-  app.use((req, res, next) => { res.set('X-Content-Type-Options', 'nosniff'); res.set('Referrer-Policy', 'no-referrer'); next(); });
+  if (trustedProxies) app.set('trust proxy', trustedProxies);
+  const read = id => store.read ? store.read(id) : store.get(id);
+  const processor = createCaptureProcessor();
   const renditions = createRenditions({speech, directory:speechDirectory, resume:resumeSpeech});
-  installRenditions(app, store, renditions);
-  const active = new Map();
-  app.post('/api/snapshots/:id/image-reading', async (req, res) => {
+  let closing = false;
+
+  app.use((req,res,next) => {
+    res.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});
+    next();
+  });
+  app.get('/healthz', (_req,res) => res.set('Cache-Control','no-store').status(closing ? 503 : 200).json({ok:!closing}));
+  app.use(compression({threshold:1024,level:4,filter:(req,res) => {
+    if (req.path.startsWith('/api/admin/') || req.headers.range) return false;
+    return compression.filter(req,res);
+  }}));
+  app.use('/api', (req,res,next) => {
+    res.set('Cache-Control','no-store');
+    if (closing) return res.set('Retry-After','5').status(503).json({error:'The service is restarting. Try again shortly.'});
+    next();
+  });
+  const speechBudget = createBudget({burst:60,perMinute:120});
+  app.post(['/api/speech','/api/snapshots/:id/speech-renditions','/api/speech-renditions/:id/{*action}'],speechBudget);
+  app.post(['/api/effect-studio/render','/api/snapshots/:id/image-reading'],createBudget({burst:8,perMinute:12}));
+  app.use('/api/snapshots/:id/speech-renditions',express.json({limit:'8mb'}));
+  app.use('/api/snapshots/:id/image-reading',express.json({limit:'8mb'}));
+  app.use('/api/effect-studio/render',express.json({limit:'64kb'}));
+  app.use(express.json({limit:'16kb'}));
+
+  installRenditions(app,store,renditions);
+  app.post('/api/snapshots/:id/image-reading',async (req,res) => {
     if (!imageReading) return res.status(503).json({error:'Image reading is turned off.'});
-    if (req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && ![`http://${req.headers.host}`, `https://${req.headers.host}`].includes(req.headers.origin))) return res.status(403).json({error:'Cross-origin image analysis is not allowed.'});
-    if (!store.get(req.params.id)) return res.status(404).json({error:'Snapshot not found.'});
-    try { res.json(await imageReading.read(req.params.id, req.body?.url)); }
+    if (req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && ![`http://${req.headers.host}`,`https://${req.headers.host}`].includes(req.headers.origin))) return res.status(403).json({error:'Cross-origin image analysis is not allowed.'});
+    if (!(store.has ? store.has(req.params.id) : read(req.params.id))) return res.status(404).json({error:'Snapshot not found.'});
+    try { res.json(await imageReading.read(req.params.id,req.body?.url)); }
     catch (error) { res.status(422).json({error:error.message}); }
   });
-  app.post('/api/speech', async (req, res) => {
-    if (!allowedPageRequest(req)) return res.status(403).json({error: 'Cross-origin speech is not allowed.'});
-    const controller = new AbortController();
-    res.on('close', () => controller.abort());
-    try { res.json(await speech.generate(req.body, controller.signal)); }
-    catch (error) { if (!res.destroyed) res.status(422).json({error: error.message}); }
-  });
-  installEffects(app, speech);
-  const requireAdmin = installAdmin(app, adminPassword);
-  installVerification(app, requireAdmin, verificationManager);
-  app.get('/api/admin/snapshots', requireAdmin, (req, res) => res.json(store.list()));
-  app.get('/api/snapshots', (req, res, next) => {
-    res.set('Cache-Control', 'no-store');
-    if (typeof req.query.url === 'string' && req.query.url.trim()) return res.json(store.list(normalizeUrl(req.query.url)));
-    requireAdmin(req, res, next);
-  }, (req, res) => res.json(store.list()));
-  app.post('/api/capture', async (req, res) => {
-    if (!allowedPageRequest(req)) return res.status(403).json({error: 'Cross-origin captures are not allowed.'});
-    let url;
-    try { url = normalizeUrl(req.body?.url); } catch (error) { return res.status(400).json({error: error.message}); }
-    const mode = req.body.mode || 'auto';
-    if (!['auto','html','browser'].includes(mode)) return res.status(400).json({error:'Invalid capture mode.'});
-    if (!req.body.fresh && mode === 'auto') { const existing = store.list(url)[0]; if (existing?.wordCount > 0) return res.json(existing); }
-    const key = `${mode}:${url}`;
-    if (!active.has(key) && active.size >= 2) return res.status(429).json({error: 'Two captures are already in progress. Please try again shortly.'});
-    if (!active.has(key)) {
-      const pending = captureDiagnostics(url, async () => store.save(await capturePage(url, undefined, {mode}))).finally(() => active.delete(key));
-      active.set(key, pending);
+  app.post('/api/speech',async (req,res) => {
+    if (!allowedPageRequest(req)) return res.status(403).json({error:'Cross-origin speech is not allowed.'});
+    try {
+      const result = await speech.generate(req.body,disconnectSignal(res));
+      if (!res.destroyed) res.json(result);
+    } catch (error) {
+      if ([429,503].includes(error.status)) res.set('Retry-After','5');
+      if (!res.destroyed) res.status(error.status || 422).json({error:error.message});
     }
-    try { const doc = await active.get(key); res.json({id: doc.id, unchanged: doc.unchanged, capturedAt: doc.capturedAt, url: doc.url, finalUrl: doc.finalUrl, title: doc.title, wordCount: doc.wordCount}); }
-    catch (error) { res.status(error.verificationId ? 409 : 422).json({error: error.message || 'This page could not be captured.', ...(error.verificationId ? {verificationId:error.verificationId} : {})}); }
   });
-  app.get('/api/snapshots/:id/favicons', async (req, res) => {
-    const doc = store.get(req.params.id);
+  installEffects(app,speech,renderEffects);
+  const requireAdmin = installAdmin(app,adminPassword);
+  installVerification(app,requireAdmin,verificationManager);
+  app.get('/api/admin/snapshots',requireAdmin,(_req,res) => res.json(store.list()));
+  app.get('/api/snapshots',(req,res,next) => {
+    if (typeof req.query.url === 'string' && req.query.url.trim()) {
+      let url;
+      try { url = normalizeUrl(req.query.url); }
+      catch (error) { return res.status(400).json({error:error.message}); }
+      const limit = Number(req.query.limit ?? 100);
+      const before = req.query.before;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100 ||
+          (before !== undefined && (typeof before !== 'string' || !before || before.length > 128))) {
+        return res.status(400).json({error:'Invalid version range.'});
+      }
+      return res.json(store.list(url,{limit,before}));
+    }
+    requireAdmin(req,res,next);
+  },(_req,res) => res.json(store.list()));
+  const queue = installCapture(app,{
+    store, capturePage:capturePage || processor.capture, isAdmin:requireAdmin.authorized, limits:captureLimits,
+  });
+
+  // Only pre-icon archives require another parse. Keep this optional work
+  // off the HTTP thread, share it per snapshot and back off missing sources.
+  const iconQueue = createCaptureQueue({concurrency:1,capacity:4,waitMs:5000});
+  const missingIcons = new Map();
+  const recoverIcons = faviconLoader || processor.icons;
+  app.get('/api/snapshots/:id/favicons',async (req,res) => {
+    const doc = read(req.params.id);
     if (!doc) return res.status(404).json({error:'Snapshot not found.'});
-    // Legacy snapshots never saved icon bytes. Recover once, without changing history.
     let icons = doc.favicons ?? store.recoveredFavicons(doc.id);
-    if (!icons) {
-      icons = await faviconLoader(doc);
-      if (icons.length) store.saveRecoveredFavicons(doc.id, icons);
+    if (!icons && !(missingIcons.get(doc.id) > Date.now())) {
+      icons = await iconQueue.submit(doc.id,async signal => {
+        const result = await recoverIcons(doc,signal);
+        signal.throwIfAborted();
+        missingIcons.delete(doc.id);
+        if (result.length) store.saveRecoveredFavicons(doc.id,result);
+        else {
+          missingIcons.set(doc.id,Date.now() + 300_000);
+          if (missingIcons.size > 1000) missingIcons.delete(missingIcons.keys().next().value);
+        }
+        return result;
+      },disconnectSignal(res)).catch(() => []);
     }
-    res.set('Cache-Control', 'private, max-age=3600').json({icons});
+    if (!res.destroyed) res.set('Cache-Control',icons?.length ? 'private, max-age=3600' : 'private, max-age=300').json({icons:icons || []});
   });
-  app.get('/api/snapshots/:id', (req, res) => {
-    const doc = store.get(req.params.id); if (!doc) return res.status(404).json({error: 'Snapshot not found.'});
-    const {originalHtml, favicons, ...data} = doc; res.json(data);
+  app.get('/api/snapshots/:id',(req,res) => {
+    const doc = read(req.params.id);
+    if (!doc) return res.status(404).json({error:'Snapshot not found.'});
+    const {originalHtml, favicons, ...data} = doc;
+    if (req.query.view === 'reader') { delete data.blocks; delete data.text; }
+    res.json(data);
   });
-  app.get('/snapshots/:id/original', (req, res) => {
-    const doc = store.get(req.params.id); if (!doc) return res.status(404).send('Snapshot not found.');
-    const nonce = randomBytes(18).toString('base64');
-    const scripts = doc.scriptsDisabled ? `'nonce-${nonce}'` : "https: http: data: blob: 'unsafe-inline' 'unsafe-eval'";
-    res.set('Content-Security-Policy', `default-src https: http: data: blob:; script-src ${scripts}; style-src https: http: data: 'unsafe-inline'; img-src https: http: data: blob:; font-src https: http: data:; connect-src https: http: wss: ws:; object-src 'none'; base-uri https: http:; form-action https: http:; sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads`);
-    res.set('Cache-Control', 'no-store');
-    const bridge = `<script nonce="${nonce}">(() => {
-      const send = (type, payload) => parent.postMessage({voicesite: true, type, ...payload}, '*');
-      const setTheme = (${archiveTheme.toString()})(document);
-      // Theme messages must work even when the saved page cannot initialize speech.
-      addEventListener('message', event => {
-        if (event.source !== parent || !event.data?.voicesite || event.data.type !== 'theme') return;
-        setTheme(event.data.dark === true);
-      });
-      (${archiveLinks.toString()})(document, document.baseURI, location.origin, path => send('navigate', {path}));
-      let buildToken;
-      const surface = (${readingSurface.toString()})(document.body, words => send('words', {words, token:buildToken}), index => send('read', {index}), enabled => send('follow', {enabled}));
-      addEventListener('message', event => {
-        if (event.source !== parent || !event.data?.voicesite) return;
-        if (event.data.type === 'images') send('images', {urls:surface.images(), token:event.data.token});
-        if (event.data.type === 'build') { buildToken = event.data.token; surface.build(event.data.imageText); }
-        if (event.data.type === 'anchor') send('anchor', {anchor:surface.anchor(), token:event.data.token});
-        if (event.data.type === 'restore') surface.restore(event.data.anchor);
-        if (event.data.type === 'highlight') surface.highlight(event.data.index, event.data.mode);
-        if (event.data.type === 'follow') surface.setFollowing(event.data.enabled === true);
-      });
-      send('ready', {});
-    })();</script>`;
-    res.type('html').send(doc.originalHtml + bridge);
+  installReplay(app,read);
+  installAssets(app);
+  app.use((error,req,res,next) => {
+    if (res.headersSent) return next(error);
+    if (res.destroyed) return;
+    if (error.type === 'entity.too.large') return res.status(413).json({error:'This request is too large.'});
+    if (error.status >= 400 && error.status < 500) return res.status(error.status).json({error:'Invalid request.'});
+    logEvent('request.failed',{code:error.code,errorType:error.name});
+    res.status(500).json({error:'The request could not be completed. Please try again.'});
   });
-  const web = fileURLToPath(new URL('../web/', import.meta.url));
-  // Content-addressed URLs prevent a CDN from mixing an old app bundle with new HTML.
-  const assets = ['app.js', 'archive-links.js', 'style.css', 'reading.js', 'player.js', 'link-audio.js', 'favicon.js', 'favicon.png', 'favicon.svg', 'verification.js'].map(name => ({name, body: readFileSync(resolve(web, name))}));
-  const revision = createHash('sha256').update(Buffer.concat(assets.map(a => a.body))).digest('hex').slice(0, 16);
-  let shell = readFileSync(resolve(web, 'index.html'), 'utf8');
-  for (const asset of assets) {
-    const path = `/assets/${revision}/${asset.name}`;
-    shell = shell.replace(`"/${asset.name}"`, `"${path}"`);
-    app.get(path, (req, res) => res.set('Cache-Control', 'public, max-age=31536000, immutable').type(asset.name.split('.').pop()).send(asset.body));
-  }
-  const sendShell = (req, res) => res.set('Cache-Control', 'no-store').type('html').send(shell);
-  app.get(['/', '/index.html'], sendShell);
-  app.get(['/effect-studio', '/effect-studio/'], (req, res) => res.set('Cache-Control','no-store').sendFile(resolve(web, 'studio.html')));
-  app.get('/favicon.ico', (req, res) => res.type('png').sendFile(resolve(web, 'favicon.png')));
-  app.use(express.static(web, {index: false, setHeaders: res => res.set('Cache-Control', 'no-cache')}));
-  app.get('/assets/{*path}', (req, res) => res.status(404).send('Asset not found. Reload the page.'));
-  app.get('/api/{*path}', (req, res) => res.status(404).json({error: 'Not found.'}));
-  app.get('/{*path}', sendShell);
-  app.use((error, req, res, next) => res.status(400).json({error: error.message || 'Invalid request.'}));
+
+  app.locals.shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    queue.close();
+    iconQueue.close();
+    renditions.close();
+    speech.close?.();
+    await processor.close();
+    store.close?.();
+  };
   return app;
 }
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT || 28767);
-  for (const signal of ['SIGTERM','SIGINT']) process.once(signal, async () => {
-    await closeCaptureBrowser();
-    process.exit(0);
+  const app = createApp({resumeSpeech:true});
+  const server = app.listen(port,process.env.HOST || '127.0.0.1', () => {
+    console.log(`Voicesite is running at http://localhost:${server.address().port}`);
   });
-  createApp({resumeSpeech:true}).listen(port, process.env.HOST || '127.0.0.1', () => console.log(`Voicesite is running at http://localhost:${port}`));
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    const closed = new Promise(resolve => server.close(resolve));
+    const deadline = setTimeout(() => server.closeAllConnections(),10_000);
+    deadline.unref();
+    await closed;
+    clearTimeout(deadline);
+    await Promise.all([app.locals.shutdown(), closeCaptureBrowser()]);
+  };
+  for (const signal of ['SIGTERM','SIGINT']) process.once(signal,stop);
 }

@@ -1,6 +1,8 @@
 # Voicesite
 
-A text-first web archive and reader. Save the words, HTML structure, and CSS of a public page; switch between a clean article view and the saved original formatting. Image URLs, including responsive and common lazy-loaded images, are retained and loaded directly from the original website in both views. CSS background images also use live URLs. Fonts, media, scripts, SVG icons, form controls, and their original styling are retained. Asset bytes other than CSS and favicons remain live-linked rather than duplicated in storage. Text and reader content are saved independently of those live assets.
+Voicesite saves public web pages for reading and listening. It keeps the original markup, article text, reader HTML, stylesheets and favicons. Images, fonts, media and other live resources still depend on their source sites.
+
+**Snapshots are public.** Anyone with the original URL can look up its versions. Never submit a private link, password reset URL, personal document or sign-in token. Removing a recent item from a browser leaves its saved copy on the server.
 
 ## Run
 
@@ -13,18 +15,24 @@ pnpm dev
 
 Open http://localhost:28767. For a network-accessible preview, run `HOST=0.0.0.0 pnpm start`. `PORT` overrides 28767; `ARCHIVE_DB` overrides `data/archive.sqlite3`. The existing legacy `data/library.sqlite3` and audio files are untouched. The previous Python service has been replaced by the Node service described below.
 
+The three short home-page recordings work with the Node service alone. For on-demand narration, configure [local speech](#playback-and-saved-audio). The [Effect Studio](#effect-studio) also needs its processing environment. Browser capture requires Chrome or Chromium, Xvfb and xdotool.
+
 ## Use
 
-- Paste a public URL on the home page, or visit `http://localhost:28767/https://example.com/article?query=value`. A bare domain such as `/example.com/article` also works.
-- The first visit saves a snapshot. Repeat visits open the latest saved copy; the header’s refresh button resaves the page. Identical captures update the latest snapshot’s timestamp and retain its URL; changed captures create a new version.
-- The address bar retains the source URL: `/https://example.com/article?query=value`. The version dropdown and Copy link use `#snapshot=<id>` to select a specific version without consuming source query parameters. Existing `/archive/<id>` links still work and are replaced in the address bar with the source URL plus version fragment.
-- Pages open in a wide **Original** view beneath a persistent 34px Voicesite / Saved page header, which shows the page title left-aligned and links to the live site. The header shows the saved date/time as a version dropdown, with a compact resave button beside it. Click the page title in the top bar to paste another URL; Enter or Go opens it, and Escape cancels. The **Reader** button in the top bar switches between original and reader views. The floating bottom bubble controls speech playback and voice selection. The speed number opens speed presets; the live-page link remains in the header.
-- Older snapshots retain their earlier capture settings. Use the header’s refresh button to create a new snapshot with the current asset-preserving behavior.
-- Reading extraction uses [Mozilla Readability](https://github.com/mozilla/readability), with a sanitized page-content fallback when no article is detected.
+- Enter a public URL or visit `http://localhost:28767/https://example.com/article?query=value`. A bare domain such as `/example.com/article` also works. Automatic capture reopens the latest saved copy. **Without scripts** makes a new capture with source scripts disabled. **Wait for page** requires an administrator.
+- The viewer opens the saved layout. Use **Reader** for an article with adjustable text size. Select the page title to enter a different address. Press Escape to cancel editing.
+- **Page options** lets you open the live site, save a fresh copy, browse versions, copy a version link or keep a shared page locally. An unchanged resave updates the latest timestamp. A changed page gets a new version. Reader extraction uses [Mozilla Readability](https://github.com/mozilla/readability) with a sanitized fallback.
+- A version link retains the original query string and adds `#snapshot=<id>`. Legacy `/archive/<id>` links open the same snapshot and update the address bar.
+- **Your archive** holds up to 100 recent entries in this browser. Search by title or URL, sort, pin, remove, or undo a removal. Saving a page adds it to the list. Viewing a shared version adds it only if you choose **Add to your archive**. If local storage is unavailable, the list lasts until the page is reloaded.
+- Try the three sample recordings or open their transcripts before saving anything. **Effect Studio** accepts your own short script.
 
 ## Read aloud
 
-Click a word in either view to read from that point, or press Play to start at the beginning. Choose Bella, Michael, Nicole, or Eric (Kokoro). The bottom bubble provides Play/Pause, voice selection, − / speed / + controls, and **Save full audio**. Play generates audio as needed. Highlighting follows the spoken word. Reading scrolls the active line into view near the bottom or top edge, leaving room for the controls; reduced-motion preferences are respected. Speed buttons adjust by 0.1×; clicking the speed number opens 0.25×–3× presets at 0.25× intervals. The bottom bar shows audio position / total duration (for example, `1:23 / 12:45`). Saved chunks use their actual durations; missing chunks are estimated at 180 words per minute and the total is marked `≈` until all durations are known. Earlier ungenerated chunks can also make the current position approximate when seeking ahead. This is an audio timeline: changing speed changes how fast the clock advances, not the total duration. There is no options menu or separate playback status text. Visible images are announced in document order as “Image” or “Image: [alt text]” and outlined while spoken. Modifier-click still follows links.
+Press Play, select a word in the text, or drag the timeline to a new position. Seeking while paused stays paused. The highlight follows narration until you scroll away. **Follow narration** brings the spoken word back into view. Switching layouts keeps the current audio and maps the highlight to the corresponding words. Links remain navigable. Visible images are announced using their alt text when available.
+
+Bella, Michael, Nicole and Eric are local Kokoro English voices. On mixed-script pages, the bundled phonemizer approximates some non-Latin pronunciations. Language and pronunciation can be wrong. Each view supports up to 100,000 words. The browser remembers the voice, speed, appearance and reader text size. Pages in **Your archive** also keep their last listening position locally. Reopening one restores the view and word without autoplay. Choose **Start over** to return to the beginning.
+
+The speed controls adjust playback by 0.1×. Select the speed number for 0.25×–3× presets. The clock combines measured clip durations with an estimate of 180 words per minute for missing clips. The ≈ symbol indicates an estimate. Playback speed changes how fast the clock advances. On supported browsers, device media controls pause, resume and seek across the entire narration. Position updates continue while the tab plays audio in the background. Reduced-motion preferences are respected.
 
 ### Local image reading (disabled)
 
@@ -45,7 +53,13 @@ The setup downloads [BLIP base](https://huggingface.co/Salesforce/blip-image-cap
 
 Text and existing alt text are available for playback immediately. OCR classification uses text density and confidence to choose between text alone and a caption with text; complex columns, small lettering, and non-English text can be misread. OCR text is capped at 19,500 characters with an audible omission notice. Captions are generated descriptions and may be inaccurate.
 
-Text is grouped at sentence and block boundaries, targeting at most 450 characters per chunk. Long sentences split at word boundaries. Chunks always start from the same page-wide boundaries: clicking a word seeks to its Kokoro timestamp within its existing chunk instead of splitting and regenerating text from that word. Playback generates missing chunks as needed and queues two ahead. A word click prioritizes that chunk and the next two over earlier background chunks and stale lookahead. The latest click takes priority; any inference already running finishes before the prioritized work starts. Newly prepared pages target 100 characters in the opening part so playback can begin sooner.
+### Playback and saved audio
+
+Text is grouped at sentence and block boundaries, targeting at most 450 characters per chunk. Long sentences split at word boundaries. Newly prepared pages target 100 characters in the opening part so playback can begin sooner. Clicking a word seeks to its Kokoro timestamp within its existing chunk.
+
+The player shows **Generating…** while it waits for audio. You can still press the button to pause. Once playback begins the button reads **Pause**, even if the rest of the page is still saving.
+
+The worker finishes the chunk already running, then prioritizes the selected passage over background saves and audio queued ahead. Playback also requests the next two chunks when space permits. A new click releases the previous request’s priority once no other reader is waiting for that clip. A full queue can give a background slot to playback, and full-page saves retry displaced work.
 
 **Save full audio** prepares the entire narration in the selected voice for replay on Voicesite. It shows the number of parts saved, then **Audio saved**. You can play or pause while it works. This server job continues after you pause or close the browser; interrupted jobs resume when the server starts. A failed job can be retried without losing completed clips. Each voice has its own audio. Playback speed is applied in the browser and does not regenerate anything.
 
@@ -57,9 +71,22 @@ Configure `KOKORO_PYTHON` with a Python environment containing Kokoro, torch, nu
 
 Original-view reading uses an injected message bridge inside the opaque-origin sandbox; the parent never accesses the frame DOM. The bridge indexes visible text on load or view selection. Source scripts that later replace content may invalidate those ranges; toggling views rebuilds them. Highlighting uses the browser CSS Custom Highlight API. The curated voices are English voices.
 
-`GET /api/snapshots/:id` returns article HTML, plain article text, and whole-page `blocks`. Each block includes text, tag type, and an ID that maps to `data-read-id` on the archived original element. Speech reads the rendered DOM, including image alt text, rather than using these static block references.
+### Working on narration
 
-`POST /api/capture` accepts `{ "url": "https://example.com", "fresh": false, "mode": "auto" }`. Modes are `auto` (fast HTML, escalating empty/script-dependent shells and Reddit to a browser), `html` (Without scripts), and `browser` (Wait for page). Explicit modes perform a new capture; automatic mode reuses a saved nonempty snapshot unless `fresh` is true. Empty/loading-only responses are rejected rather than archived. `GET /api/admin/snapshots` lists the latest 100 snapshots after admin sign-in. The unfiltered legacy `GET /api/snapshots` also requires admin authentication; `GET /api/snapshots?url=...` remains public and returns versions for an exact source URL. `/snapshots/:id/original` serves the saved original HTML in an opaque-origin sandbox. Original scripts, styles, fonts, images, media, and embeds may load from their original locations. The frame can run scripts and forms but cannot read the parent app DOM, cookies, or storage. Reader HTML is separately sanitized before insertion into the app. External assets depend on source availability, CORS/embedding policy, and hotlink permissions.
+- `web/player.js` connects the controls, word highlighting and view switching. The visible words can differ from the words being spoken. Switching views remaps the highlight and keeps the same audio playing.
+- `web/playback.js` manages browser audio from a Play or seek gesture through the last clip. Pausing keeps the session alive, including while the next clip loads. A seek creates a new session.
+- `web/rendition.js` registers a page, text sequence and voice, fetches clips, and tracks full saves. Changing voice or page retires the old requests. The server continues any requested full save.
+- `web/reading.js` contains word mapping and timing helpers. Keep `readingSurface` self-contained because `server/replay.js` also embeds it in archived pages.
+- `server/renditions.js` owns saved clips and generation priority. `server/speech.js` runs the speech worker.
+
+`server/assets.js` fingerprints supported assets under `web/` recursively. Use relative imports inside modules and stylesheets. Home and Studio HTML get the current revision at startup. The archive shell defers the sample gallery and reader images. The shell disables caching, while versioned assets support immutable caching and media byte ranges.
+
+### Snapshot and capture APIs
+
+- `POST /api/capture` accepts `{"url":"https://example.com","fresh":false,"mode":"auto"}`. Explicit `html` and `browser` modes always request a capture. Empty and loading-only pages are rejected. An interactive request without a session returns 401 with `requiresAdmin`. A waiting administrator session returns 409 with a verification ID.
+- `GET /api/snapshots/:id` returns article HTML, plain text and page blocks mapped to `data-read-id` attributes. The viewer uses `?view=reader` to omit duplicate text and blocks. `GET /snapshots/:id/original` serves the original inside an opaque-origin sandbox.
+- `GET /api/snapshots?url=...` returns the latest 100 summaries for an exact URL. Set `limit` between 1 and 100 and pass the final ID as `before` to continue. The viewer loads 50 versions at a time. `GET /api/admin/snapshots` and unfiltered `GET /api/snapshots` require admin authentication and return at most 100 recent pages.
+- `GET /healthz` reports HTTP process availability. Use a separate synthesis check for speech readiness.
 
 ## Server capture security
 
@@ -67,40 +94,48 @@ Captures first use a dedicated server HTTP client, not a personal browser profil
 
 Stock Chromium is launched directly (rather than through Playwright's automation launcher), with its sandbox enabled on a private Xvfb display. Playwright attaches over container-local CDP for navigation, screenshots, and DOM capture; no debugging port is published. Admin input is delivered through X11 with xdotool. All browser HTTP/HTTPS connections use a loopback proxy that validates every DNS answer and connects directly to a validated public IP, including CONNECT tunnels and subresources. Chrome's implicit localhost proxy bypass, QUIC, non-proxied WebRTC UDP, and direct DNS resolution are disabled; service workers are bypassed for the capture page; downloads, popups, and media are blocked. Fonts are allowed. The proxy limits connections and network bytes. This is application-level protection, not a container/network-namespace security boundary.
 
-The fallback uses a dedicated Chromium profile per requested origin under `data/browser-state/profiles` (directories mode 0700), retaining site state even after an unsuccessful verification. It never opens your personal Chrome profile. One browser stays alive for up to two minutes between captures of the same origin, displaying only a blank page while idle; switching origins or idle expiry closes it. The profile remains on disk. Graceful service shutdown closes the browser to flush profile state. Set `BROWSER_CAPTURE=0` to disable the fallback, `BROWSER_EXECUTABLE` to override the browser executable, or `BROWSER_STATE_DIR` to change the profile directory. Chrome/Chromium, Xvfb, and xdotool must be installed. Only one live browser fallback runs at once. Persistence and native manual input do not guarantee that a site will accept its verification.
+Anonymous captures receive temporary profiles that are removed when their desktop closes. Anonymous requests cannot reuse a pending administrator result or a signed-in verification browser. One live browser fallback runs at once. Browser work can return 429 if that slot is busy.
 
-If an automatic challenge persists for eight seconds, or a rendered page still lacks content after fifteen seconds, the capture returns a verification ID and the UI opens a live verification dialog. **The admin password is required to view screenshots or interact with the browser.** All verification API endpoints live under `/api/admin/verifications`, use the existing admin session, reject cross-origin requests, and disable caching. Controls relay bounded pointer movement, presses/releases, scrolling, text, and a small allowlist of keys; they do not expose CDP, arbitrary JavaScript, or navigation commands. The browser stays open for up to five minutes. Wait for page opens this dialog even for pages without a challenge. Once the content looks ready, press Capture this page; interactive sessions wait for this explicit action. The button skips automatic stability checks but rejects a recognized challenge. Clearance state is retained, and the saved DOM passes through the existing archive pipeline. Failures show the underlying capture error. Completed browser results expire after two minutes if not consumed. Cancel closes the waiting page; service restarts discard waiting sessions. The dialog and tab title notify the active user; no email, push, or background messaging is sent.
+Administrators use service-owned profiles per requested origin under `data/browser-state/profiles`. An idle desktop shows a blank page and is retained for up to two minutes. Changing origins closes it. Profile state persists on disk. **Do not sign in to personal accounts.** Administrator sessions share these profiles, and captured pages remain public. Use `BROWSER_CAPTURE=0` to disable fallback, `BROWSER_EXECUTABLE` to choose Chromium, or `BROWSER_STATE_DIR` to change profile storage.
+
+An administrator can use **Wait for page** to review the browser before saving. Automatic capture can also request review after eight seconds of verification or fifteen seconds of incomplete rendering. Anonymous visitors receive an explanation when review is necessary. Screenshots and input require a signed-in administrator under `/api/admin/verifications`. Press **Capture this page** when the content is ready. A recognized challenge must be cleared first. Cancel closes the page, and sessions expire after five minutes. Completed results expire after two minutes.
 
 Every HTML/CSS fetch and redirect validates the destination and all DNS answers, rejects private/reserved addresses and URL credentials, and pins the connection to validated addresses. Redirect chains are limited to six requests and a 45-second overall fetch budget, with individual request timeouts. Declared and decoded response sizes are bounded, and connections are destroyed on completion or failure. Database writes use bound parameters rather than interpolating page content into SQL.
 
 Ordinary automatic HTML captures retain source JavaScript and live resources, including interactions such as dismissing subscription popups. Without scripts captures and browser-rendered captures disable source scripts; a nonce-authorized Voicesite bridge still supports reading, links, and appearance controls. Browser rendering waits for meaningful main content to remain stable for two seconds (five seconds for Reddit), with Reddit requiring a loaded post. Flattened shadow components retain their original inline styles and complete resolved styles in a priority layer. Identical resolved styles are shared without allowing source stylesheet selectors to override them. Browser snapshots retain the capture browser’s light/dark preference for source media queries; turning Voicesite dark mode off removes its overlay without forcing a light palette. The saved composed DOM includes open shadow roots and slotted content and does not rerun source hydration scripts. This preserves what loaded rather than returning to a loading screen; it does not load an entire infinite comment feed. The existing opaque-origin sandbox separates the source page from Voicesite; reader HTML is sanitized. These server protections do not make an untrusted source site safe to visit. Source URLs and query strings are saved verbatim, so URL-embedded tokens become part of the shared snapshot.
 
-## Before opening this service to other users
+## Capacity, data and operations
 
-The current deployment assumes a single trusted owner. Admin authentication protects browser viewing/control, **not the public capture endpoint**. Address these before inviting public use:
+This is a single-host service with shared public snapshots, an operator password, SQLite, a local speech worker and local audio files. It has no tenant accounts, private libraries or distributed scheduling. Application-level limits bound concurrent work within one process.
 
-- Isolate browser cookies, local storage, verification sessions, pending capture results, and snapshot ownership per authenticated user. Today origin-scoped state and snapshots are shared. Do not sign into personal accounts in the verification browser; any resulting cookies would be reused by later captures of that origin.
-- The deployed service runs as the isolated hosting account in restricted rootless Podman with enforced egress rules and resource limits. Chrome retains its sandbox and receives only desktop environment variables, not app credentials. Browser and app still share this project container and its data mount; consider a separate browser worker container before multi-user use.
-- Add capture authentication, rate limits, queue/resource quotas, abuse controls, and per-user authorization for verification IDs. Currently any admin session can control any waiting browser, and anonymous requests can consume the one browser slot.
-- Define state retention and deletion, backup protection, log retention, and handling of URL-embedded credentials. Future extension uploads of logged-in pages need explicit private storage, access controls, and sanitization; they must not enter the current shared snapshot model by default.
-- Review source-script replay, CSRF/session behavior, browser patching, challenge expiration, and remote-control access as part of a public-launch security review. Keep browser debugging ports and the internal proxy inaccessible externally.
+- Capture admits two distinct jobs and eight waiting jobs. A queued job can wait 20 seconds. Concurrent saves of the same URL, mode and access level share work. Losing the last listener cancels unfinished capture work. DOM extraction runs in reusable worker threads. Anonymous HTML and rendered DOM input are limited to 16 MB. Administrator captures retain the previous unrestricted main document size.
+- Up to 80 stylesheets can be fetched, with a 2 MB per-file limit, an approximate 25 MB download budget, a 36 MB embedding budget and four import levels. Missing styles retain a live URL. The browser proxy permits up to 240 connections and approximately 40 MB per capture. Source availability, scripts and embedding policies affect fidelity. Dynamic comments, sign-in screens and protected pages can remain incomplete.
+- The local speech worker accepts 12 waiting inferences. Identical requests share work. The recent speech cache holds at most 20 entries and 32 MiB of serialized results. Inference has a 120-second deadline. Full narration allows up to 12 active jobs, rotates between pages and records pending IDs in `SPEECH_DIR/queue.json`. The first upgrade builds that index from existing manifests. Back up the entire speech directory. Files have no automatic expiry.
+- The per-address capture budget starts at 12 requests and refills at 20 per minute. Cached automatic opens bypass it. Speech starts at 60 and refills at 120 per minute. Studio and image processing share a budget of 8, refilling at 12 per minute. A 429 response includes `Retry-After`. Behind a reverse proxy, set `TRUSTED_PROXIES` to the actual trusted addresses or CIDRs as understood by Express. With no setting, clients behind a tunnel can share its address and limits. Only trust a proxy that controls the forwarded address chain.
+- SQLite uses WAL and a summary table populated lazily for older snapshots. Stop the service or use the SQLite backup API for a consistent backup. Retain snapshots, speech and any operator profiles according to your data policy. URL query strings are redacted from capture diagnostics but stored in the archive. Paths remain visible in logs.
 
-## Capture limits
+### Readiness for a larger rollout
 
-Capture saves server-returned HTML and CSS, or a frozen rendered DOM when browser rendering is selected or needed. Original replay loads source scripts and live assets. Login-only content, anti-bot pages, JavaScript-rendered articles, and dynamically loaded comments may be inaccessible or incomplete. Only the requested page is captured; links open the live destination. Original mode retains visual markup and source behavior, but is not a transparent proxy of the original origin. Login, cookies/local storage, origin-dependent API calls, some embedded frames, and JavaScript-only initial content may not work. The persistent reader text remains usable when live assets or services disappear. Objects requiring browser plugins are not enabled.
-
-Main page HTML and rendered DOM have no application size ceiling. Stylesheets are limited to 2 MB each, 80 stylesheet resources / roughly 25 MB per capture, with a 45-second resource scheduling budget and 12-second individual request timeout. Stylesheets that fail to save (including parsing, size, and time limits) retain their live URL and are reported in the viewer. Nested CSS imports are saved up to four levels; CSS font/image URLs and image-set candidates are resolved to their original stylesheet location; inline data assets and SVG fragment references are retained. Integrity hashes are removed from rewritten stylesheet links so the browser accepts the saved CSS. Two different captures can run concurrently; duplicate in-flight requests share a capture. Browser fallback is limited to one live session, normally with a 60-second navigation/rendering budget; a manual verification session extends that to five minutes. Chrome startup has a separate 10-second limit. The browser proxy caps network traffic at roughly 40 MB and 240 connections.
-
-Data lives in `data/archive.sqlite3` (SQLite WAL). Back up the data directory while the app is stopped or use SQLite's backup API. No migration of the legacy Python database is performed. Snapshot storage is shared, without accounts or quotas. The home page’s “You recently archived” list stores up to 100 snapshot summaries in this browser’s localStorage. Successful archive requests (including reuse and resave) add to it; simply viewing a shared snapshot does not. Clearing browser data clears the local list, not the saved snapshots. Existing global history is not imported into personal lists.
+Before serving separate businesses, define authentication, ownership, retention, deletion and support policies. Separate browser workers from application data and use shared admission controls, a durable queue, storage suitable for multiple instances, and independent speech capacity. Keep operator controls isolated. Exercise backups, restores, failure recovery and sustained peak traffic on representative infrastructure. Monitor database and audio growth, queue depth, worker failures, request latency and disk space. The local checks below do not establish production capacity.
 
 ## Verification
 
+Run from the project root. The browser, load and capture checks create disposable data and bind only to loopback.
+
 ```sh
 pnpm test
-node --check web/app.js
+pnpm test:browser
+pnpm test:model
+pnpm test:load
+pnpm test:captures
+pnpm build:extension
+python3 -m unittest discover -s deploy -p 'test_*.py'
 ```
 
-Tests cover extraction, text references, asset skipping, CSS imports, reader sanitization, original control/SVG/script preservation, CSS live fallback, public-IP filtering, persistent versions, API reuse/recapture, sandbox response headers, responsive/live image URL handling, and versioned frontend asset delivery. The capture client validates public destinations and redirects and pins resolved addresses to the connection.
+- `test:browser` uses Playwright and axe-core. It checks desktop and touch layouts, keyboard controls, sharing, real media decoding, downloads, storage failures and navigation. It uses a generated tone in place of inference. Set `TEST_BROWSER` for a custom Chromium executable or install additional engines with `pnpm exec playwright-core install firefox webkit` and run `TEST_ENGINE=firefox pnpm test:browser` or `TEST_ENGINE=webkit pnpm test:browser`. Linux hosts may also need browser system libraries.
+- `test:model` requires the configured local Kokoro and effects environments. It verifies all four voices, WAV duration, mixed-script word positions, processed timing and replay from disk after restarting the audio manager.
+- `test:load` launches a separate local production process. It mixes home, script, cached capture, version list, reader and original-page requests across 96 seeded articles. Override `LOAD_CLIENTS` and `LOAD_REQUESTS` to change concurrency and run length. No public pages are requested.
+- `test:captures` sends 32 simultaneous saves of eight synthetic HTML pages through real DOM workers and storage, checks deduplication and measures health requests. Neither load test measures public network latency or simultaneous speech inference.
 
 ## Deployment
 
@@ -192,7 +227,7 @@ Resave comparison checks the complete captured document (including original HTML
 
 ## Effect Studio
 
-Open `/effect-studio` (also linked in the home footer) to compare original Kokoro speech with adjustable processing. Paste up to 600 spoken characters, select text and use the Italics / Caps / Link buttons, or write `*emphasis*`, `ALL CAPS`, and `[link text]`. Nested marks combine. Caps detection excludes single letters and numbers; acronyms are treated as caps in this experimental studio. This is a small notation editor, not a full Markdown parser.
+Open `/effect-studio` from the main navigation or footer to compare original Kokoro speech with adjustable processing. Paste up to 600 spoken characters, select text and use the Italics / Caps / Link buttons, or write `*emphasis*`, `ALL CAPS`, and `[link text]`. Nested marks combine. Caps detection excludes single letters and numbers; acronyms are treated as caps in this experimental studio. This is a small notation editor, not a full Markdown parser.
 
 Each format has an enable toggle, pitch lift (−4 to +4 semitones), volume (−6 to +6 dB), word length (100–140%), and echo (0–60%). Gentle, Expressive, and Obvious presets make comparison easy. Render again after editing; the underlying speech cache reuses unchanged text/voice. Text, voice, and settings persist in this browser. Both WAV versions and the settings JSON can be downloaded. Studio settings do not change archive playback.
 
@@ -209,7 +244,7 @@ Praat/Parselmouth analyzes the whole clip and uses overlap-add resynthesis with 
 
 `pnpm test` includes parser, API validation, cross-origin rejection, and actual processing/timing tests when `.venv-effects` is installed.
 
-Favicons are saved as image bytes with new snapshots and displayed with the Voicesite open-book badge at bottom right. The home page uses a PNG favicon, with an SVG logo and `/favicon.ico` fallback. Older snapshots recover and cache an icon on first view; that recovered icon may differ from the historical one. Resaving captures the current icon. Failed icon captures use the Voicesite icon.
+Favicons are saved as image bytes with new snapshots and displayed with the Voicesite open-book badge at bottom right. The home page uses a PNG favicon, an SVG logo and a `/favicon.ico` fallback. Older snapshots recover and cache an icon on first view; that recovered icon may differ from the historical one. Resaving captures the current icon. Failed icon captures use the Voicesite icon.
 
 ## Chrome extension: read the current page
 

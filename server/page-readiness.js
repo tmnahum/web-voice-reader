@@ -33,7 +33,7 @@ export function inspectRenderedPage() {
 export function serializeRenderedPage() {
   const output = document.implementation.createHTMLDocument('');
   const styles = new Map();
-  const prefix = 'vs-' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16)).join('') + '-';
+  const frozen = [], reserved = new Set();
   // An earliest important layer outranks source stylesheet selectors. Preserve
   // original inline declarations, including their higher-priority !important.
   function freezeStyle(node, clone) {
@@ -46,7 +46,7 @@ export function serializeRenderedPage() {
       if (!styles.has(css)) styles.set(css,styles.size.toString(36));
       return styles.get(css);
     });
-    clone.setAttribute('data-' + prefix + 'style',tokens.join(' '));
+    frozen.push([clone,tokens.join(' ')]);
     clone.style.setProperty('animation','none','important');
     clone.style.setProperty('transition','none','important');
   }
@@ -66,6 +66,7 @@ export function serializeRenderedPage() {
     if (inShadow && tag === 'style') return null;
     const clone = output.importNode(node,false);
     for (const attr of [...clone.attributes]) {
+      if (attr.name.startsWith('data-vs-')) reserved.add(attr.name);
       if (/^on/i.test(attr.name) || attr.name === 'srcdoc' || /^(?:javascript|vbscript):/i.test(attr.value.trim())) clone.removeAttribute(attr.name);
     }
     if (tag === 'input') clone.setAttribute('value','');
@@ -78,8 +79,17 @@ export function serializeRenderedPage() {
     return clone;
   }
   const root = copy(document.documentElement);
-  const stylesheet = output.createElement('style');
-  stylesheet.textContent = '@layer ' + prefix + 'snapshot {' + [...styles].map(([css,name]) => '[data-' + prefix + 'style~="' + name + '"]{' + css + '}').join('\n') + '}';
-  root.querySelector('head').prepend(stylesheet);
+  // A random layer name used to make unchanged pages look like new
+  // versions. Choose a stable attribute without taking one from the author.
+  if (frozen.length) {
+    let n = 0;
+    while (reserved.has('data-vs-archive-' + n + '-style')) n++;
+    const prefix = 'vs-archive-' + n + '-';
+    for (const [element,tokens] of frozen) element.setAttribute('data-' + prefix + 'style',tokens);
+    const stylesheet = output.createElement('style');
+    stylesheet.textContent = '@layer ' + prefix + 'snapshot {' + [...styles].map(([css,name]) =>
+      '[data-' + prefix + 'style~="' + name + '"]{' + css.replaceAll('<','\\3c ') + '}').join('\n') + '}';
+    root.querySelector('head').prepend(stylesheet);
+  }
   return '<!doctype html>\n' + root.outerHTML;
 }

@@ -78,6 +78,8 @@ export async function createBrowserProxy({resolveHost = lookup, connect = net.co
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     get bytes() { return bytes; },
+    get exhausted() { return closed || connections >= 240; },
+    resetBudget() { bytes = 0; connections = 0; },
     async close() {
       closed = true;
       for (const socket of sockets) socket.destroy();

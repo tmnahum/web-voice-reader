@@ -1,40 +1,235 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link id="favicon" rel="icon" type="image/png" sizes="64x64" href="/favicon.png"><title>Voicesite — A quieter place for the web</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="Save a public web page, read a clean copy, or listen to it with natural-sounding narration.">
+  <link id="favicon" rel="icon" type="image/png" sizes="64x64" href="/favicon.png">
+  <title>Voicesite — Save pages and listen to the web</title>
+  <link rel="preload" href="/fonts/dm-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/newsreader.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/base.css">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="modulepreload" href="/player.js">
+  <link rel="modulepreload" href="/common.js">
+  <link rel="modulepreload" href="/reading.js">
+  <link rel="modulepreload" href="/playback.js">
+  <link rel="modulepreload" href="/link-audio.js">
+  <link rel="modulepreload" href="/rendition.js">
+  <link rel="modulepreload" href="/media-session.js">
+  <script type="module" src="/app.js"></script>
+</head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<header class="site-header"><a class="brand" href="/" aria-label="Voicesite home"><img class="brand-icon" src="/favicon.svg" alt="" width="33" height="33"> voicesite<span class="brand-dot">.</span></a><span class="header-note">A little less noise. A little more permanence.</span><a class="library-link" href="/">Your archive <span>↗</span></a></header>
-<main id="main">
-<section id="home">
-<div class="hero"><div class="eyebrow"><span class="dot"></span> SAVE THE PAGE. KEEP THE WORDS.</div><h1>The web moves on.<br><em>Your pages stay.</em></h1><p>Archive a page as it is. Read it without the noise.<br>A personal home for the things worth keeping.</p>
-<form id="capture-form" class="capture-form"><label class="sr-only" for="url-input">Website URL</label><span class="input-icon" aria-hidden="true">↗</span><input id="url-input" type="text" placeholder="Paste a link to save for later…" required autocomplete="url" spellcheck="false"><button type="submit">Archive page <span aria-hidden="true">→</span></button></form>
-<label class="capture-choice">Capture <select id="capture-mode"><option value="auto">Automatic</option><option value="html">Without scripts</option><option value="browser">Wait for page</option></select></label>
-<div class="url-tip">Or go straight there: <code><span id="domain"></span>/https://example.com</code></div>
-</div>
-<div class="features"><div><span class="feature-number">01 / PRESERVE</span><h3>A moment, saved.</h3><p>Keep a dated copy, even as the live web changes.</p></div><div><span class="feature-number">02 / FOCUS</span><h3>Just you and the words.</h3><p>Switch from the original page to a clean reader.</p></div><div><span class="feature-number">03 / RETURN</span><h3>Always on your shelf.</h3><p>Revisit your snapshots whenever you need them.</p></div></div>
-<section class="library"><div class="section-heading"><div><span class="eyebrow">YOUR COLLECTION</span><h2>You recently archived <span id="archive-count">0</span></h2></div><label class="search-label"><span aria-hidden="true">⌕</span><input id="search" aria-label="Search your archive" placeholder="Find a saved page"></label></div><p class="library-note">Saved in this browser only. Clearing browser data clears this list.</p><div id="archive-list"></div></section>
-<footer>Made for a more thoughtful web.<a href="/effect-studio">Effect Studio ↗</a><a href="/admin/recently-archived">Admin archive ↗</a></footer>
-</section>
-<section id="admin" class="library" hidden>
-<div class="section-heading"><div><span class="eyebrow">ADMIN ONLY</span><h2>Global recently archived <span id="admin-count" hidden>0</span></h2></div><button id="admin-logout" hidden>Sign out</button></div>
-<p class="library-note">The latest 100 snapshots saved by everyone.</p>
-<form id="admin-login" class="admin-login"><label for="admin-password">Admin password</label><input id="admin-password" type="password" autocomplete="current-password" required><button type="submit">Unlock archive</button></form>
-<p id="admin-message" role="status"></p>
-<div id="admin-library" hidden><label class="search-label"><span aria-hidden="true">⌕</span><input id="admin-search" aria-label="Search global archive" placeholder="Find a saved page"></label><div id="admin-list"></div></div>
-</section>
-<section id="viewer" hidden>
-<header class="archive-header"><a href="/" class="archive-brand" aria-label="Voicesite home"><img src="/favicon.svg" alt="" width="20" height="20"> <strong>voicesite<span>.</span></strong></a><div class="view-controls" role="group" aria-label="Page appearance"><button id="reader-mode" aria-pressed="false" title="Toggle reader view">Reader</button><button id="dark-mode" type="button" aria-label="Dark mode" aria-pressed="false" title="Turn on dark mode for this page"><svg class="theme-icon theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.75"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg><svg class="theme-icon theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 13.1A8.5 8.5 0 0 1 10.9 3.5a8.5 8.5 0 1 0 9.6 9.6Z"/></svg></button></div><button type="button" class="header-title" id="header-title" aria-label="Enter another page URL" aria-expanded="false" aria-controls="header-url-form"></button><form id="header-url-form" hidden><input id="header-url" type="text" inputmode="url" aria-label="Page URL" placeholder="Paste a page URL…" autocomplete="url" autocapitalize="off" spellcheck="false" required><button type="submit" aria-label="Open pasted URL">Go</button></form><label class="archive-label" for="versions">Saved</label><select id="versions" aria-label="Saved page version"></select><select id="recapture-mode" aria-label="Capture method for resaving"><option value="auto">Automatic</option><option value="html">Without scripts</option><option value="browser">Wait for page</option></select><button id="recapture" class="header-refresh" aria-label="Resave page" title="Save the page again"><span aria-hidden="true">↻</span></button><a id="header-live-link" target="_blank" rel="noopener noreferrer" aria-label="Open original website"><span>Live site </span>↗</a></header>
-<nav class="control-bubble" aria-label="Voice reading controls">
-<button id="play" aria-label="Read aloud" title="Read aloud from here. Audio is generated as you listen.">▶ Play</button>
-<button id="follow-narration" type="button" title="Jump to the spoken word and resume automatic scrolling" hidden>Follow narration</button>
-<select id="voice" aria-label="Reading voice"><option value="af_bella">Bella</option><option value="am_michael">Michael</option><option value="af_nicole">Nicole</option><option value="am_eric">Eric</option></select>
-<div class="speed-control" role="group" aria-label="Reading speed"><button id="slower" aria-label="Decrease reading speed">−</button><div class="speed-picker"><button id="speed" aria-label="Choose reading speed" aria-expanded="false" aria-controls="speed-presets">1×</button><div id="speed-presets" class="speed-presets" role="group" aria-label="Speed presets" hidden><button type="button" data-speed="0.25">0.25×</button><button type="button" data-speed="0.5">0.5×</button><button type="button" data-speed="0.75">0.75×</button><button type="button" data-speed="1">1×</button><button type="button" data-speed="1.25">1.25×</button><button type="button" data-speed="1.5">1.5×</button><button type="button" data-speed="1.75">1.75×</button><button type="button" data-speed="2">2×</button><button type="button" data-speed="2.25">2.25×</button><button type="button" data-speed="2.5">2.5×</button><button type="button" data-speed="2.75">2.75×</button><button type="button" data-speed="3">3×</button></div></div><button id="faster" aria-label="Increase reading speed">+</button></div>
-<span id="read-time" aria-label="Audio position and total duration">0:00 / --:--</span>
-<button id="generate-speech" aria-live="polite" title="Prepare the entire page in this voice for replay on Voicesite.">Save full audio</button>
-</nav>
-<article id="reader"><div class="article-meta" id="article-meta"></div><h2 id="reader-title"></h2><div id="reader-content"></div><div class="article-end">◇<p>End of the saved page</p></div></article>
-<iframe id="original" title="Archived original page" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" hidden></iframe>
-</section>
-<section id="loading" hidden aria-live="polite"><div class="spinner"></div><span class="eyebrow">A MOMENT OF PRESERVATION</span><h2>Saving a little piece of the web.</h2><p>Capturing the text, preserving its styles, and finding the words.<br>This can take up to a minute.</p></section>
-<div id="error" role="alert" hidden><strong>We couldn’t save that page.</strong><p id="error-message"></p><button id="dismiss-error">Back to archive</button></div>
-</main><div id="toast" role="status"></div>
-</body></html>
+<header class="site-header">
+  <div class="header-inner wrap">
+    <a class="brand" href="/" aria-label="Voicesite home"><img src="/favicon.svg" alt="" width="36" height="36"><span>voicesite<b>.</b></span></a>
+    <nav class="site-nav" aria-label="Main">
+      <a class="library-link" href="/#archive" title="Your archive"><svg class="icon" aria-hidden="true"><use href="/icons.svg#library"/></svg><span>Your archive</span></a>
+      <a href="/effect-studio" title="Effect Studio"><svg class="icon" aria-hidden="true"><use href="/icons.svg#studio"/></svg><span>Effect Studio</span></a>
+      <div class="nav-tools">
+        <button class="icon-button" data-help aria-label="How Voicesite works" title="How Voicesite works"><svg class="icon" aria-hidden="true"><use href="/icons.svg#help"/></svg></button>
+        <button class="theme-toggle" data-theme aria-label="Dark mode" aria-pressed="false" title="Turn on dark mode">
+          <svg class="icon theme-moon" aria-hidden="true"><use href="/icons.svg#moon"/></svg>
+          <svg class="icon theme-sun" aria-hidden="true"><use href="/icons.svg#sun"/></svg>
+        </button>
+      </div>
+    </nav>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <noscript><p class="wrap">Enable JavaScript to save a page or use the audio player.</p></noscript>
+  <section id="home" class="wrap" aria-labelledby="home-title">
+    <div class="hero">
+      <div class="hero-copy">
+        <h1 id="home-title">Read the web.<br><em>Listen along.</em></h1>
+        <p>Save a web page to read without distractions or listen to it in a natural voice.</p>
+        <form id="capture-form" class="capture-form" novalidate>
+          <label class="sr-only" for="url-input">Public page URL</label>
+          <svg class="icon input-icon" aria-hidden="true"><use href="/icons.svg#link"/></svg>
+          <input id="url-input" type="text" inputmode="url" placeholder="Paste a page URL" required autocomplete="url" autocapitalize="off" spellcheck="false" aria-describedby="capture-privacy url-error">
+          <button class="button primary" type="submit" disabled>Save page <svg class="icon" aria-hidden="true"><use href="/icons.svg#arrow"/></svg></button>
+        </form>
+        <p id="url-error" class="field-error" role="alert" hidden></p>
+        <div class="capture-options">
+          <label class="choice">
+            <svg class="icon" aria-hidden="true"><use href="/icons.svg#settings"/></svg>
+            <select id="capture-mode" aria-label="Capture method">
+              <option value="auto">Automatic capture</option>
+              <option value="html">Without scripts</option>
+              <option value="browser">Wait for page (admin)</option>
+            </select>
+            <svg class="icon chevron" aria-hidden="true"><use href="/icons.svg#down"/></svg>
+          </label>
+          <button id="capture-privacy" data-help>Saved pages are public <svg class="icon" aria-hidden="true"><use href="/icons.svg#info"/></svg></button>
+        </div>
+      </div>
+      <img class="hero-art" src="/media/listening.webp"
+        srcset="/media/listening-small.webp 720w, /media/listening.webp 1536w"
+        sizes="(max-width: 680px) 66vw, (max-width: 1300px) 48vw, 630px" width="1536" height="1024" fetchpriority="high" alt="">
+    </div>
+    <section class="samples" aria-labelledby="samples-title">
+      <div class="section-heading">
+        <h2 id="samples-title">Listen to a sample</h2>
+        <a href="/effect-studio" class="inline-link">Try your own text <svg class="icon" aria-hidden="true"><use href="/icons.svg#arrow"/></svg></a>
+      </div>
+      <div id="sample-list"></div>
+    </section>
+    <section class="library" aria-labelledby="archive-title" id="archive" tabindex="-1">
+      <div class="section-heading">
+        <h2 id="archive-title">Your archive <span class="count" id="archive-count">0</span></h2>
+        <div id="archive-tools" class="archive-tools" hidden>
+          <label class="search-label"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg><input type="search" id="search" aria-label="Search your archive" placeholder="Find a saved page"></label>
+          <select id="sort" aria-label="Sort your archive"><option value="recent">Recently saved</option><option value="oldest">Oldest first</option><option value="title">Title A–Z</option><option value="short">Shortest first</option></select>
+        </div>
+      </div>
+      <p class="library-note" id="library-note">Your recent list is kept in this browser. Removing a page from the list leaves its public copy intact.</p>
+      <div id="archive-list"></div>
+    </section>
+    <footer>
+      <span>Voicesite</span>
+      <nav aria-label="Footer">
+        <button data-help>How it works</button><a href="/effect-studio">Effect Studio</a><a href="/admin/recently-archived">Admin archive</a>
+      </nav>
+    </footer>
+  </section>
+
+  <section id="admin" class="library wrap" hidden tabindex="-1">
+    <div class="section-heading">
+      <h1>Admin archive <span class="count" id="admin-count" hidden>0</span></h1>
+      <button class="button secondary" id="admin-logout" hidden>Sign out</button>
+    </div>
+    <p class="library-note">The latest 100 snapshots saved by everyone.</p>
+    <form id="admin-login" class="admin-login" hidden>
+      <label for="admin-password">Admin password</label>
+      <input id="admin-password" type="password" autocomplete="current-password" required>
+      <button type="submit" class="button primary">Sign in</button>
+    </form>
+    <p id="admin-message" role="status"></p>
+    <div id="admin-library" hidden>
+      <label class="search-label"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg><input type="search" id="admin-search" aria-label="Search global archive" placeholder="Find a saved page"></label>
+      <div id="admin-list"></div>
+    </div>
+  </section>
+
+  <section id="viewer" hidden tabindex="-1" aria-label="Saved page">
+    <header class="archive-header">
+      <a href="/" class="archive-brand" aria-label="Voicesite home"><img src="/favicon.svg" alt="" width="30" height="30"><span>voicesite<b>.</b></span></a>
+      <button type="button" id="header-title" aria-label="Enter another page URL" aria-expanded="false" aria-controls="header-url-form"></button>
+      <form id="header-url-form" hidden>
+        <input id="header-url" type="text" inputmode="url" aria-label="Page URL" placeholder="Paste a page URL" autocomplete="url" autocapitalize="off" spellcheck="false" required>
+        <button type="submit" class="button primary" aria-label="Open pasted URL">Go</button>
+        <button type="button" id="cancel-url" class="icon-button" aria-label="Cancel editing URL"><svg class="icon" aria-hidden="true"><use href="/icons.svg#close"/></svg></button>
+      </form>
+      <div class="view-controls" role="group" aria-label="Page appearance">
+        <button id="reader-mode" class="button" aria-pressed="false" title="Toggle reader view"><svg class="icon" aria-hidden="true"><use href="/icons.svg#book"/></svg> Reader</button>
+        <button id="dark-mode" class="theme-toggle" data-theme type="button" aria-label="Dark mode" aria-pressed="false" title="Turn on dark mode">
+          <svg class="icon theme-moon" aria-hidden="true"><use href="/icons.svg#moon"/></svg>
+          <svg class="icon theme-sun" aria-hidden="true"><use href="/icons.svg#sun"/></svg>
+        </button>
+      </div>
+      <div class="page-tools">
+        <button class="icon-button" id="page-menu" aria-expanded="false" aria-controls="page-options" aria-label="Page options" title="Page options"><svg class="icon" aria-hidden="true"><use href="/icons.svg#more"/></svg></button>
+        <div id="page-options" hidden>
+          <h2>Saved page</h2>
+          <p id="source-name"></p>
+          <label for="versions">Saved version</label>
+          <select id="versions" aria-label="Saved page version"></select>
+          <button id="older-versions" class="inline-link" hidden>Load older versions</button>
+          <p id="asset-note" hidden></p>
+          <label for="recapture-mode">Save a fresh copy</label>
+          <div class="resave-row">
+            <select id="recapture-mode" aria-label="Capture method for resaving"><option value="auto">Automatic</option><option value="html">Without scripts</option><option value="browser">Wait for page (admin)</option></select>
+            <button id="recapture" class="button secondary" aria-label="Resave page" title="Save the page again"><svg class="icon" aria-hidden="true"><use href="/icons.svg#refresh"/></svg> Resave</button>
+          </div>
+          <div class="page-actions">
+            <button id="copy-link" class="inline-link"><svg class="icon" aria-hidden="true"><use href="/icons.svg#copy"/></svg>Copy version link</button>
+            <a id="header-live-link" class="inline-link" target="_blank" rel="noopener noreferrer" aria-label="Open original website">Live site <svg class="icon" aria-hidden="true"><use href="/icons.svg#up-right"/></svg></a>
+          </div>
+          <button id="keep-page" class="inline-link" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg>Add to your archive</button>
+          <a class="inline-link" href="/#archive"><svg class="icon" aria-hidden="true"><use href="/icons.svg#library"/></svg>Your archive</a>
+        </div>
+      </div>
+    </header>
+    <nav class="control-bubble" aria-label="Voice reading controls">
+      <button id="follow-narration" type="button" class="button secondary" title="Jump to the spoken word and resume automatic scrolling" hidden>Follow narration</button>
+      <button id="play" class="button primary" aria-label="Play narration" title="Read aloud from here">
+        <svg class="icon play-icon" aria-hidden="true"><use href="/icons.svg#play"/></svg>
+        <svg class="icon pause-icon" aria-hidden="true"><use href="/icons.svg#pause"/></svg>
+        <span>Play</span>
+      </button>
+      <div class="timeline">
+        <input id="seek" aria-label="Seek in narration" type="range" min="0" max="1" value="0" step="0.1" disabled>
+        <span id="read-time">0:00 / --:--</span>
+      </div>
+      <label class="choice voice-choice">
+        <svg class="icon" aria-hidden="true"><use href="/icons.svg#studio"/></svg>
+        <select id="voice" aria-label="Reading voice"><option value="af_bella">Bella</option><option value="am_michael">Michael</option><option value="af_nicole">Nicole</option><option value="am_eric">Eric</option></select>
+        <svg class="icon chevron" aria-hidden="true"><use href="/icons.svg#down"/></svg>
+      </label>
+      <div class="speed-control" role="group" aria-label="Reading speed">
+        <button id="slower" aria-label="Decrease reading speed">−</button>
+        <div class="speed-picker">
+          <button id="speed" aria-label="Choose reading speed" aria-expanded="false" aria-controls="speed-presets">1×</button>
+          <div id="speed-presets" role="group" aria-label="Speed presets" hidden></div>
+        </div>
+        <button id="faster" aria-label="Increase reading speed">+</button>
+      </div>
+      <button id="generate-speech" class="button" aria-live="polite" title="Prepare the entire page in this voice for replay on Voicesite.">Save full audio</button>
+    </nav>
+    <article id="reader" hidden>
+      <div class="article-meta">
+        <span id="article-meta"></span>
+        <div class="font-controls" role="group" aria-label="Reader text size">
+          <button id="smaller" aria-label="A− Decrease text size">A−</button><button id="larger" aria-label="A+ Increase text size">A+</button>
+        </div>
+      </div>
+      <h1 id="reader-title"></h1>
+      <div id="reader-content"></div>
+      <div class="article-end">End of saved page</div>
+    </article>
+    <template id="original-frame">
+      <iframe id="original" title="Archived original page" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" hidden></iframe>
+    </template>
+  </section>
+
+  <section id="loading" class="state-screen wrap" hidden tabindex="-1">
+    <div class="spinner" aria-hidden="true"></div>
+    <div role="status"><h1 id="loading-title">Saving your page…</h1><p id="loading-message">Preparing a copy for reading and listening.</p></div>
+    <button class="button secondary" id="cancel-loading">Cancel</button>
+  </section>
+  <section id="error" class="state-screen wrap" hidden tabindex="-1">
+    <svg class="icon" aria-hidden="true"><use href="/icons.svg#alert"/></svg>
+    <div role="alert"><h1 id="error-title">We couldn’t save that page</h1><p id="error-message"></p></div>
+    <div class="error-actions">
+      <button class="button primary" id="retry">Try again</button>
+      <button class="button secondary" id="dismiss-error">Back to home</button>
+    </div>
+  </section>
+</main>
+<div id="toast" role="status"></div>
+<dialog id="help" aria-labelledby="help-title">
+  <div class="dialog-heading">
+    <h2 id="help-title">How Voicesite works</h2>
+    <button class="icon-button" aria-label="Close help" data-close><svg class="icon" aria-hidden="true"><use href="/icons.svg#close"/></svg></button>
+  </div>
+  <h3>Start with a public link</h3>
+  <p>Anyone with the URL can find saved versions. Avoid private links, sign-in codes and personal information. Your recent list and listening positions stay in this browser.</p>
+  <h3>Choose how to save</h3>
+  <p>Automatic capture opens the latest copy or saves a new one. Without scripts creates a fresh copy with site scripts disabled. Wait for page lets an administrator review a rendered page before saving.</p>
+  <h3>Read or listen</h3>
+  <p>Choose Reader for a clean layout. Press Play or select any word to start there. Choose a voice and speed, or save the full narration for replay. Our four voices are designed for English. Pronunciation in other languages is approximate. Images and some styles still load from the live site.</p>
+  <h3>Keep a version</h3>
+  <p>Use Page options to resave, switch versions or copy a link to a specific snapshot. You can also open a URL directly by typing <code><span id="domain"></span>/https://example.com</code>.</p>
+  <button class="button primary" data-close>Got it</button>
+</dialog>
+<dialog id="transcript" aria-labelledby="transcript-title">
+  <div class="dialog-heading"><h2 id="transcript-title"></h2><button class="icon-button" aria-label="Close transcript" data-close><svg class="icon" aria-hidden="true"><use href="/icons.svg#close"/></svg></button></div>
+  <p></p><button class="button primary" id="transcript-play">Play sample</button>
+</dialog>
+<dialog id="share" aria-labelledby="share-title">
+  <div class="dialog-heading"><h2 id="share-title">Version link</h2><button class="icon-button" aria-label="Close" data-close><svg class="icon" aria-hidden="true"><use href="/icons.svg#close"/></svg></button></div>
+  <p>Select and copy this link to share the saved version.</p><input id="share-url" aria-label="Version link" readonly>
+</dialog>
+</body>
+</html>

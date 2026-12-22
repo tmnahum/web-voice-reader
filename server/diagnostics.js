@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 
 const context = new AsyncLocalStorage();
+export const diagnosticContext = () => context.getStore();
+export const withDiagnosticContext = (value, task) => context.run(value,task);
 export function logUrl(value) {
   try {
     const url = new URL(value);

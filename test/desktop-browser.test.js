@@ -61,3 +61,28 @@ test('profile recovery removes retired-container locks but refuses a live local 
   await assert.rejects(clearStaleProfileLock(profile),/already in use/);
   assert.ok((await lstat(join(profile,'SingletonLock'))).isSymbolicLink());
 });
+
+test('anonymous capture never reuses the administrator profile or another visitor’s profile',async t => {
+  const {existsSync} = await import('node:fs');
+  const profiles = [];
+  const pool = createDesktopPool({
+    directory:'/isolated',createDisplay:async () => ({close(){}}),
+    createProxy:async () => ({close:async () => {}}),
+    launch:async ({profile}) => {
+      profiles.push(profile);
+      return {page:{isClosed:()=>false,goto:async()=>{}},close:async()=>{}};
+    },
+  });
+  t.after(() => pool.close());
+  const acquire = ephemeral => pool.acquire('https://one.example','one',{ephemeral});
+  await pool.release(await acquire(false));
+  for (const index of [1,2]) {
+    const visitor = await acquire(true);
+    assert.ok(existsSync(profiles[index]));
+    assert.notEqual(profiles[index],profiles[index-1]);
+    await pool.release(visitor);
+    assert.ok(!existsSync(profiles[index]));
+  }
+  await pool.release(await acquire(false));
+  assert.equal(profiles[0],profiles[3]);
+});

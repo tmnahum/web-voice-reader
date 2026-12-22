@@ -1,55 +1,85 @@
-import { readingSurface, readingProgress, formatReadingTime, mapReadingWords } from './reading.js';
-import { addLinkEcho } from './link-audio.js';
+import { readingSurface, wordAtTime, readingProgress, seekPoint, formatReadingTime, mapReadingWords } from './reading.js';
+import { createPlayback } from './playback.js';
+import { createRendition } from './rendition.js';
+import { createMediaControls } from './media-session.js';
+import { notify, preference, setPreference } from './common.js';
+
 const $ = id => document.getElementById(id);
-async function api(url, body) {
-  const response = await fetch(url, body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  const value = await response.json();
-  if (!response.ok) throw new Error(value.error || 'Speech request failed. Please retry.');
-  return value;
-}
-// Used when a browser blocks media-element play after the speech request.
-function bufferedClip(context, buffer, offset, rate, onended) {
-  let source, startedAt;
-  const time = () => Math.min(buffer.duration, offset + (source ? (context.currentTime - startedAt) * rate : 0));
-  return {
-    get currentTime() { return time(); },
-    set playbackRate(value) {
-      offset = time();
-      startedAt = context.currentTime;
-      rate = value;
-      if (source) source.playbackRate.value = rate;
-    },
-    play() {
-      if (source) return;
-      source = context.createBufferSource();
-      source.buffer = buffer;
-      source.playbackRate.value = rate;
-      source.connect(context.destination);
-      source.onended = onended;
-      startedAt = context.currentTime;
-      source.start(0, offset);
-    },
-    pause() {
-      if (!source) return;
-      offset = time();
-      source.onended = null;
-      source.stop();
-      source.disconnect();
-      source = null;
-    },
-  };
-}
-export function createPlayer() {
-  let preparation = 0, preparing = false, waitingForWords = false, position = null, completed = false;
-  let snapshot, mode = 'original', surface, words = [], index = 0, generation = 0, context = 0;
-  let running = false, paused = false, speed = 1, audio, playbackContext, frame, objectUrl, poll;
-  let rendition, loadingRendition, clip = 0, currentWords = [];
-  let lastHighlight, saving = false, saveError, pollVersion = 0;
-  let following = true, viewWords = [], toView = [], fromView = [], speechMode = mode;
+
+export function createPlayer(openReader, saveProgress = () => {}) {
+  // Narration stays fixed across view switches. Only the word mapping changes.
+  let snapshot, rendition, words = [], speechMode = 'original';
+  let mode = 'original', surface, preparation = 0, preparing = false;
+  let tooLong = false, viewWords = [], toView = [], fromView = [], lastHighlight, following = true;
+  let playback, frame, speed = 1, index = 0, clip = 0, currentWords = [];
+  let position = null, completed = false;
   let savedAnchor = null, anchorRequest = null, anchorToken = 0;
+  let loadingTimer, pendingSeek, scrubbing = false;
+  let bookmark, lastSavedWord = -1, lastSavedView, lastSavedTime = 0, hasPosition = false;
+  function rememberPosition() {
+    if (!snapshot || !words.length || !hasPosition || (index === lastSavedWord && mode === lastSavedView)) return;
+    lastSavedWord = index;
+    lastSavedView = mode;
+    lastSavedTime = Date.now();
+    const point = mode !== speechMode && toView[index] >= 0
+      ? {view:mode,index:toView[index],length:viewWords.length}
+      : {view:speechMode,index,length:words.length};
+    saveProgress(snapshot,index > 0 && !completed ? point : null);
+  }
+  function prepareMissingOriginal() {
+    if (mode === 'original' && !preparing && !tooLong && !viewWords.length) prepare();
+  }
+  function resumeHighlight() {
+    if (!snapshot || document.hidden) return;
+    prepareMissingOriginal();
+    // The tab can be frozen between audio events. Re-read the current clock
+    // and replace any suspended animation frame without touching playback.
+    if (playback?.ready && !playback.paused) {
+      lastHighlight = undefined;
+      tick();
+    }
+  }
+  window.addEventListener('pagehide',rememberPosition);
+  window.addEventListener('pageshow',event => { if (event.persisted) resumeHighlight(); });
+  document.addEventListener('visibilitychange',() => {
+    if (document.hidden) rememberPosition();
+    else resumeHighlight();
+  });
+  function startOver() {
+    const playing = playback && !playback.paused;
+    reset();
+    index = 0;
+    position = pendingSeek = null;
+    completed = false;
+    rememberPosition();
+    if (mode === 'reader') surface?.restore({atTop:true});
+    else send({type:'restore',anchor:{atTop:true}});
+    if (playing) start(0);
+    else renderSaved();
+  }
+  const seek = $('seek');
+  const voice = $('voice');
+  function mediaSeek(seconds) {
+    if (!seek || seek.disabled || !Number.isFinite(seconds)) return;
+    seek.value = seconds;
+    seek.onchange();
+  }
+  const media = createMediaControls({
+    play:() => { if (!playback || playback.paused) $('play').click(); },
+    pause:() => { if (playback && !playback.paused) playback.toggle(); },
+    stop:() => { rememberPosition(); reset(); },
+    seekto:({seekTime}) => mediaSeek(seekTime),
+    seekbackward:({seekOffset = 10}) => mediaSeek(Number(seek.value) - seekOffset),
+    seekforward:({seekOffset = 10}) => mediaSeek(Number(seek.value) + seekOffset),
+  });
+  const savedVoice = preference('voice');
+  if ([...voice.options || []].some(item => item.value === savedVoice)) voice.value = savedVoice;
   const send = data => $('original').contentWindow?.postMessage({voicesite:true,...data}, '*');
+
   function mappedAnchor(anchor) {
     if (!anchor) return null;
+    if (anchor.atTop) return {index:0, atTop:true, top:0};
+    if (!Number.isInteger(anchor.index) || anchor.index < 0 || !Number.isFinite(anchor.top)) return null;
     let mapped = fromView[anchor.index] ?? -1;
     for (let i = anchor.index; mapped < 0 && i < fromView.length; i++) mapped = fromView[i];
     return mapped >= 0 ? {...anchor, index:mapped, top:anchor.top + (mode === 'original' ? $('original').getBoundingClientRect().top : 0)} : null;
@@ -64,16 +94,19 @@ export function createPlayer() {
       send({type:'anchor', token});
     });
   }
+
   function viewRead(at) {
+    pendingSeek = null;
     if (fromView[at] >= 0) return start(fromView[at]);
     // A word exclusive to the displayed view needs that view's rendition.
-    invalidate();
-    words = viewWords; speechMode = mode;
+    selectNarration(viewWords);
     fromView = toView = words.map((_, i) => i);
     start(at);
   }
+
   function restoreView() {
-    const anchor = savedAnchor || (running && following ? {index, top:window.innerHeight * .4} : null);
+    const anchor = savedAnchor || (playback && following ? {index, top:window.innerHeight * .4} : null);
+    savedAnchor = null;
     if (mode === 'reader') surface?.setFollowing(following);
     else send({type:'follow', enabled:following});
     if (anchor) {
@@ -85,42 +118,64 @@ export function createPlayer() {
       const target = {...anchor, index:mapped, top:anchor.top - (mode === 'original' ? $('original').getBoundingClientRect().top : 0)};
       if (mode === 'reader') surface?.restore(target); else send({type:'restore', anchor:target});
     }
-    if (running) highlight(index);
+    if (playback || pendingSeek != null) highlight(index);
   }
-  function followChanged(value) { following = value; $('follow-narration').hidden = !running || following; }
+
+  function followChanged(value) {
+    following = value;
+    $('follow-narration').hidden = !playback || following;
+  }
+
   function followNarration() {
     followChanged(true);
     if (mode === 'reader') surface?.setFollowing(true);
-    else $('original').contentWindow?.postMessage({voicesite:true,type:'follow',enabled:true}, '*');
+    else send({type:'follow', enabled:true});
   }
   $('follow-narration').onclick = () => { highlight(index); followNarration(); };
-  function showError(text) {
-    $('toast').textContent = text; $('toast').classList.add('visible');
-    setTimeout(() => $('toast').classList.remove('visible'), 4000);
-  }
+  const showError = text => notify(text);
+
   function highlight(i) {
     i = i < 0 ? -1 : (toView[i] ?? -1);
     if (i === lastHighlight) return;
     lastHighlight = i;
     if (mode === 'reader') surface?.highlight(i, 'word');
-    else $('original').contentWindow?.postMessage({voicesite:true,type:'highlight',index:i,mode:'word'}, '*');
+    else send({type:'highlight', index:i, mode:'word'});
   }
-  function button() {
+
+  function renderPlay() {
     const play = $('play');
-    const active = running && !paused;
-    play.textContent = active ? (audio ? 'Ⅱ Pause' : 'Pause') : '▶ Play';
-    play.setAttribute('aria-label', active ? 'Pause reading' : 'Read aloud');
+    const active = Boolean(playback && !playback.paused);
+    const waiting = active && !playback.ready;
+    media.playing(active);
+    play.querySelector('span').textContent = waiting ? 'Generating…' : active ? 'Pause' : 'Play';
+    play.toggleAttribute('data-playing', active);
+    play.setAttribute('aria-label', waiting ? 'Generating audio. Pause reading' : active ? 'Pause reading' : 'Play narration');
     play.title = active ? 'Pause reading' : 'Read aloud from here. Audio is generated as you listen.';
-    play.setAttribute('aria-busy', String(active && !audio));
+    play.setAttribute('aria-busy', String(waiting));
   }
+
   function renderReadTime() {
     const estimate = $('read-time');
+    if (scrubbing) return;
     if (!words.length) {
+      if (seek) {
+        seek.disabled = true;
+        seek.value = 0;
+        seek.style.setProperty('--played', '0%');
+      }
       estimate.textContent = '0:00 / --:--';
       estimate.title = 'Preparing audio timeline';
       return;
     }
-    const progress = readingProgress(words.length, rendition?.chunks, index, position, completed);
+    const progress = readingProgress(words.length, rendition?.data?.chunks, index, position, completed);
+    media.position(progress,speed);
+    if (seek) {
+      seek.max = Math.max(.1,progress.total);
+      seek.value = progress.current;
+      seek.disabled = preparing || !progress.total || !rendition?.data?.chunks?.length;
+      seek.style.setProperty('--played', 100 * progress.current / (progress.total || 1) + '%');
+      seek.setAttribute('aria-valuetext', formatReadingTime(progress.current) + ' of ' + formatReadingTime(progress.total));
+    }
     const label = `${formatReadingTime(progress.current)} / ${progress.estimated ? '≈' : ''}${formatReadingTime(progress.total)}`;
     if (estimate.textContent !== label) estimate.textContent = label;
     const title = progress.estimated
@@ -133,7 +188,8 @@ export function createPlayer() {
     renderReadTime();
     $('play').disabled = !words.length && !preparing;
     const save = $('generate-speech');
-    const {status, fullGeneration, ready, total, error} = rendition || {};
+    const {data, saving = false, saveError} = rendition || {};
+    const {status, fullGeneration, ready, total, error} = data || {};
     const generating = Boolean(fullGeneration && status === 'generating');
     const complete = status === 'complete';
     const busy = preparing || saving || generating;
@@ -141,7 +197,7 @@ export function createPlayer() {
     save.setAttribute('aria-busy', String(busy));
     save.title = 'Prepare the entire page in this voice for replay on Voicesite. You can press Play anytime.';
     if (preparing) save.textContent = 'Loading text…';
-    else if (!words.length) save.textContent = 'No readable text';
+    else if (!words.length) save.textContent = tooLong ? 'Text too long' : 'No readable text';
     else if (complete) {
       save.textContent = '✓ Audio saved';
       save.title = 'The entire page is saved in this voice on Voicesite.';
@@ -152,82 +208,97 @@ export function createPlayer() {
       save.title = saveError || error || save.title;
     } else save.textContent = 'Save full audio';
   }
-  function watchSaved() {
-    clearTimeout(poll);
-    const version = ++pollVersion;
-    if (!rendition || rendition.status === 'complete' || saving) return;
-    const id = rendition.id, token = context;
-    poll = setTimeout(async () => {
-      try {
-        const value = await api(`/api/speech-renditions/${id}`);
-        if (version !== pollVersion || token !== context || rendition?.id !== id) return;
-        rendition = value; renderSaved();
-        if (value.status === 'generating') watchSaved();
-      } catch { if (version === pollVersion && token === context) watchSaved(); }
-    }, 1500);
+
+  function selectNarration(value, view = mode) {
+    rendition?.dispose();
+    words = value;
+    speechMode = view;
+    position = null;
+    pendingSeek = null;
+    completed = false;
+    rendition = words.length ? createRendition({
+      snapshot, voice: $('voice').value, view: speechMode, words,
+    }, renderSaved, showError) : null;
   }
-  async function ensure(playbackWord) {
-    if (rendition) return rendition;
-    if (preparing && !words.length) throw new Error('Page text is loading. Please try again shortly.');
-    if (!snapshot || !words.length) throw new Error('Page is loading. Please try again shortly.');
-    if (!loadingRendition || playbackWord !== undefined) {
-      const token = context;
-      const request = api(`/api/snapshots/${encodeURIComponent(snapshot)}/speech-renditions`, {voice:$('voice').value,view:speechMode,words,playbackWord}).then(value => {
-        if (token !== context) throw new Error('Reading view changed.');
-        if (request === loadingRendition) { rendition = value; renderSaved(); watchSaved(); }
-        return value;
-      }).finally(() => { if (request === loadingRendition) loadingRendition = null; });
-      loadingRendition = request;
-    }
-    return loadingRendition;
-  }
-  function reset() {
-    closeSpeeds(); generation++; audio?.pause(); audio = null;
-    if (playbackContext) { playbackContext.close().catch(() => {}); playbackContext = null; }
+
+  function reset(keepControls = false) {
+    if (!keepControls) media.clear();
+    closeSpeeds();
+    playback?.close();
+    playback = null;
+    scrubbing = false;
     cancelAnimationFrame(frame);
-    if (objectUrl) URL.revokeObjectURL(objectUrl); objectUrl = null;
-    waitingForWords = running = paused = false; highlight(-1); button(); followChanged(true);
+    highlight(-1);
+    renderPlay();
+    followChanged(true);
   }
-  function invalidate() { saving = false; saveError = null; position = null; completed = false; context++; rendition = loadingRendition = null; clearTimeout(poll); }
-  function acceptWords(value) {
+
+  function acceptWords(value,limited = false) {
+    tooLong = limited;
+    clearTimeout(loadingTimer);
     preparing = false;
     lastHighlight = undefined;
     viewWords = value;
-    if (!words.length) { words = value; speechMode = mode; }
+    const waiting = playback && !words.length;
+    if (!words.length || (!playback && !position && !index && !rendition?.saving && !rendition?.data?.fullGeneration && value.length && mode !== speechMode)) {
+      selectNarration(value);
+    }
+    if (bookmark && value.length) {
+      if (bookmark.view === mode && bookmark.length === value.length) {
+        index = lastSavedWord = bookmark.index;
+        lastSavedView = mode;
+        hasPosition = true;
+        savedAnchor = {index,top:window.innerHeight*.4};
+        if (!waiting) notify('Your listening position is saved.',{label:'Start over',run:startOver});
+      }
+      bookmark = null;
+    }
     toView = mapReadingWords(words, value);
     fromView = mapReadingWords(value, words);
-    restoreView(); renderSaved();
-    const token = context;
-    if (waitingForWords) {
-      waitingForWords = false;
-      if (words.length) beginPlayback(index, generation);
-      else { reset(); showError('This page has no readable text.'); }
-    } else if (words.length) ensure().catch(error => { if (token === context) showError(error.message); });
+    restoreView();
+    renderSaved();
+    if (waiting && !words.length && mode === 'original' && openReader) return openReader();
+    if (limited && !words.length) {
+      if (waiting) reset();
+      notify('Narration supports up to 100,000 words per view.' + (mode === 'original' ? ' Try Reader for just the article.' : ''));
+      return;
+    }
+    if (waiting) beginPlayback(playback, index);
+    else rendition?.preload();
   }
+
   function prepare() {
     if (!snapshot) return;
     const token = ++preparation;
-    preparing = true; renderSaved();
-    surface?.destroy(); surface = null;
+    preparing = true;
+    renderSaved();
+    surface?.destroy();
+    surface = null;
     if (mode === 'reader') {
-      surface = readingSurface($('reader'), acceptWords, viewRead, followChanged);
+      surface = readingSurface($('reader'), acceptWords, viewRead, followChanged, 100_000);
       surface.build();
-    } else $('original').contentWindow?.postMessage({voicesite:true,type:'build',token}, '*');
+    } else {
+      clearTimeout(loadingTimer);
+      loadingTimer = setTimeout(() => {
+        if (preparation !== token || !preparing) return;
+        preparing = false;
+        renderSaved();
+        if (!words.length && playback && openReader) openReader();
+        else if (!words.length) notify('Text is unavailable in this layout. Try Reader.');
+      }, 10_000);
+      send({type:'build', token});
+    }
   }
+
   function tick() {
     cancelAnimationFrame(frame);
-    if (!audio || !running || paused) return;
-    // Sample the media clock once. A seek or a slow frame may skip several words.
-    const time = audio.currentTime;
-    let low = 0, high = currentWords.length;
-    while (low < high) {
-      const mid = (low + high) >>> 1;
-      if (currentWords[mid].start <= time) low = mid + 1;
-      else high = mid;
-    }
-    const word = currentWords[low - 1];
-    if (word && time < word.end) {
-      index = rendition.chunks[clip].start + word.index;
+    if (!playback?.ready || playback.paused) return;
+    const time = playback.currentTime;
+    const word = wordAtTime(currentWords, time);
+    if (word) {
+      index = rendition.data.chunks[clip].start + word.index;
+      hasPosition = true;
+      if (Date.now()-lastSavedTime >= 15_000) rememberPosition();
       highlight(index);
     } else highlight(-1);
     const updateTime = !position || position.chunk !== clip || Math.abs(position.time - time) >= .1;
@@ -237,171 +308,195 @@ export function createPlayer() {
     }
     frame = requestAnimationFrame(tick);
   }
-  async function playChunk(n, token, seekIndex, prioritize = true) {
-    if (token !== generation) return;
-    if (n >= rendition.chunks.length) { reset(); completed = true; index = 0; renderSaved(); watchSaved(); return; }
-    audio?.pause(); audio = null;
-    button();
-    clip = n;
-    if (seekIndex === undefined) position = {chunk:n, time:0};
+
+  function playbackChanged() {
+    if (playback?.paused) rememberPosition();
+    renderPlay();
     renderReadTime();
+    tick();
+  }
+
+  function start(at, fraction) {
+    reset(true);
+    media.connect($('header-title').textContent || document.title, voice.selectedOptions[0]?.textContent || 'Narration');
+    index = at;
+    if (!Number.isFinite(fraction)) position = null;
+    pendingSeek = null;
+    completed = false;
+    playback = createPlayback(speed, playbackChanged, showError);
+    renderPlay();
+    followNarration();
+    highlight(index);
+    renderReadTime();
+    if (words.length || !preparing) beginPlayback(playback, at, fraction);
+  }
+
+  // Only the active session may advance the timeline. A seek, voice change
+  // or navigation replaces it, even if an old request is still completing.
+  async function beginPlayback(session, at, fraction) {
     try {
-      const result = await api(`/api/speech-renditions/${rendition.id}/chunks/${n}`, {playback:prioritize});
-      if (token !== generation) return;
-      rendition.chunks[n].ready = true;
-      if (Number.isFinite(result.duration)) rendition.chunks[n].duration = result.duration;
-      audio?.pause();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      const bytes = Uint8Array.from(atob(result.audio), c => c.charCodeAt(0));
-      const wav = new Blob([addLinkEcho(bytes, result.words, words, rendition.chunks[n].start)], {type:'audio/wav'});
-      objectUrl = URL.createObjectURL(wav);
-      const nextAudio = new Audio(); audio = nextAudio; currentWords = result.words;
-      const syncPlayback = () => {
-        // End-of-clip pauses must not prevent the next chunk from playing.
-        if (token !== generation || audio !== nextAudio || nextAudio.ended) return;
-        paused = nextAudio.paused;
-        button(); tick();
-      };
-      await new Promise((resolve,reject) => { nextAudio.onloadedmetadata = resolve; nextAudio.onerror = () => reject(new Error('Saved audio could not load. Please retry.')); nextAudio.src = objectUrl; });
-      if (token !== generation) return;
-      nextAudio.onplay = syncPlayback;
-      nextAudio.onpause = syncPlayback;
-      rendition.chunks[n].duration = audio.duration;
-      audio.playbackRate = speed;
-      if (seekIndex !== undefined) {
-        const local = seekIndex - rendition.chunks[n].start;
-        const timing = result.words.find(w => w.index >= local);
-        if (timing) audio.currentTime = timing.start;
+      if (!rendition) throw new Error('This page has no readable text.');
+      const source = rendition;
+      const registered = !!source.data;
+      const {chunks} = await source.register(at);
+      const first = chunks.findLastIndex(chunk => chunk.start <= at);
+      for (let n = first; n < chunks.length; n++) {
+        if (session !== playback) return;
+        clip = n;
+        if (n !== first) position = {chunk:n, time:0};
+        playbackChanged();
+        renderReadTime();
+        // Registration already prioritized the first clip on a cold start.
+        const result = await source.chunk(n, registered || n !== first, session.signal);
+        if (session !== playback) return;
+        currentWords = result.words;
+        await session.playClip(result, words, source.data.chunks[n], n === first ? at : undefined, n === first ? fraction : undefined);
       }
-      audio.onended = () => {
-        if (token !== generation || clip !== n) return;
-        cancelAnimationFrame(frame);
-        playChunk(n + 1,token);
-      };
-      audio.onerror = () => { if (token === generation) { reset(); showError('Audio could not play. Press Play to retry.'); } };
-      if (!paused) {
-        try { await audio.play(); }
-        catch (error) {
-          if (token !== generation) return;
-          if (error.name === 'NotAllowedError' && playbackContext?.state === 'running') {
-            // Keep pause/resume clicks as intent while the buffer is decoding.
-            audio = null;
-            const ctx = playbackContext;
-            const buffer = await ctx.decodeAudioData(await wav.arrayBuffer());
-            if (token !== generation) return;
-            audio = bufferedClip(ctx, buffer, nextAudio.currentTime, speed, nextAudio.onended);
-            if (!paused) await audio.play();
-          } else {
-            paused = true; button(); showError('Press Play to play saved audio');
-          }
-        }
+      if (session !== playback) return;
+      reset();
+      completed = true;
+      index = 0;
+      rememberPosition();
+      renderSaved();
+    } catch (error) {
+      if (session !== playback) return;
+      reset();
+      showError(error.message || 'Speech failed. Please retry.');
+    }
+  }
+
+  if (seek) {
+    seek.oninput = () => {
+      scrubbing = true;
+      const value = Number(seek.value), total = Number(seek.max);
+      seek.style.setProperty('--played', 100 * value / total + '%');
+      seek.setAttribute('aria-valuetext', formatReadingTime(value) + ' of ' + formatReadingTime(total));
+      $('read-time').textContent = formatReadingTime(value) + ' / ' + formatReadingTime(total);
+    };
+    seek.onpointercancel = () => { scrubbing = false; renderReadTime(); };
+    seek.onchange = () => {
+      scrubbing = false;
+      if (!words.length) return;
+      const resume = playback && !playback.paused;
+      const target = seekPoint(words.length, rendition?.data?.chunks, Number(seek.value));
+      index = target.index;
+      position = target.position;
+      completed = false;
+      hasPosition = true;
+      rememberPosition();
+      if (resume) start(index, target.fraction);
+      else {
+        reset(true);
+        pendingSeek = target.fraction;
+        highlight(index);
+        renderReadTime();
       }
-      if (token !== generation) return;
-      button(); tick(); watchSaved();
-    } catch (error) {
-      if (token !== generation) return;
-      reset(); showError(error.message || 'Speech failed. Please retry.');
-    }
+    };
   }
-  async function start(at = 0) {
-    reset();
-    // Firefox can require a fresh gesture after slow speech generation.
-    // Unlock Web Audio while the initiating click is still active.
-    if (window.AudioContext) {
-      try {
-        playbackContext = new window.AudioContext();
-        playbackContext.resume().catch(() => {});
-      } catch { /* Native media playback remains available. */ }
-    }
-    completed = false; position = null; index = at; running = true; button(); followNarration(); highlight(at); renderReadTime();
-    if (!words.length && preparing) { waitingForWords = true; return; }
-    await beginPlayback(at, generation);
-  }
-  async function beginPlayback(at, token) {
-    try {
-      const registered = !!rendition;
-      if (!registered) await ensure(at);
-      if (token !== generation) return;
-      let n = rendition.chunks.findIndex((c,i,all) => c.start <= at && (!all[i + 1] || all[i + 1].start > at));
-      if (n < 0) n = 0;
-      await playChunk(n,token,at,registered);
-    } catch (error) { if (token === generation) { reset(); showError(error.message); } }
-  }
-  $('play').onclick = async () => {
-    if (!running) { start(index); return; }
-    paused = !paused; button();
-    const token = generation;
-    if (paused) { audio?.pause(); cancelAnimationFrame(frame); }
-    else if (audio) {
-      try { await audio.play(); if (token === generation) tick(); }
-      catch { if (token === generation) { paused = true; button(); showError('Press Play to resume audio.'); } }
-    }
-  };
-  $('generate-speech').onclick = async () => {
-    const token = context;
-    if (saving) return;
-    saving = true; saveError = null;
-    pollVersion++; clearTimeout(poll);
-    renderSaved();
-    try {
-      const saved = await ensure();
-      if (token !== context) return;
-      const value = await api(`/api/speech-renditions/${saved.id}/generate`, {});
-      if (token !== context) return;
-      rendition = value;
-    } catch (error) {
-      if (token === context) { saveError = error.message; showError(error.message); }
-    } finally {
-      if (token === context) { saving = false; renderSaved(); watchSaved(); }
-    }
-  };
+  $('play').onclick = () => playback ? playback.toggle() : start(index,pendingSeek);
+  $('generate-speech').onclick = () => rendition?.save();
   $('voice').onchange = () => {
-    const resume = running && !paused;
-    reset(); invalidate();
+    setPreference('voice', voice.value);
+    const resume = Boolean(playback && !playback.paused);
+    if (!resume) reset();
+    selectNarration(words, speechMode);
     renderSaved();
-    if (resume) start(index); else { const token = context; ensure().catch(error => { if (token === context) showError(error.message); }); }
+    if (resume) start(index);
+    else rendition?.preload();
   };
-  function closeSpeeds() { $('speed-presets').hidden = true; $('speed').setAttribute('aria-expanded','false'); }
-  function setSpeed(value) {
+
+  const presets = $('speed-presets');
+  for (let step = 1; step <= 12; step++) {
+    const option = document.createElement('button');
+    option.type = 'button';
+    option.dataset.speed = step / 4;
+    option.textContent = step / 4 + '×';
+    presets.append(option);
+  }
+  function closeSpeeds() {
+    presets.hidden = true;
+    $('speed').setAttribute('aria-expanded', 'false');
+  }
+
+  function setSpeed(value, persist = true) {
     speed = Math.max(.25, Math.min(3, Math.round(value * 100) / 100));
+    if (persist) setPreference('speed', speed);
     $('speed').textContent = `${speed}×`;
     $('speed').setAttribute('aria-label', `Reading speed ${speed}×. Choose a preset`);
     $('slower').disabled = speed <= .25; $('faster').disabled = speed >= 3;
-    $('speed-presets').querySelectorAll('button').forEach(button => button.setAttribute('aria-pressed',String(Number(button.dataset.speed) === speed)));
-    if (audio) audio.playbackRate = speed;
+    presets.querySelectorAll('button').forEach(button => button.setAttribute('aria-pressed',String(Number(button.dataset.speed) === speed)));
+    if (playback) playback.playbackRate = speed;
     renderReadTime();
   }
   $('slower').onclick = () => setSpeed(speed - .1);
   $('faster').onclick = () => setSpeed(speed + .1);
   $('speed').onclick = () => {
-    const open = $('speed-presets').hidden;
-    $('speed-presets').hidden = !open; $('speed').setAttribute('aria-expanded',String(open));
-    if (open) ($('speed-presets').querySelector('[aria-pressed="true"]') || $('speed-presets').querySelector('button')).focus();
+    const open = presets.hidden;
+    presets.hidden = !open; $('speed').setAttribute('aria-expanded',String(open));
+    if (open) (presets.querySelector('[aria-pressed="true"]') || presets.querySelector('button'))?.focus();
   };
-  $('speed-presets').onclick = event => {
+  presets.onclick = event => {
     const button = event.target.closest('[data-speed]');
     if (button) { setSpeed(Number(button.dataset.speed)); closeSpeeds(); $('speed').focus(); }
   };
   document.addEventListener('click', event => { if (!event.target.closest('.speed-picker')) closeSpeeds(); });
-  document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('speed-presets').hidden) { closeSpeeds(); $('speed').focus(); } });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape' && !presets.hidden) { closeSpeeds(); $('speed').focus(); } });
   window.addEventListener('blur', closeSpeeds);
-  setSpeed(1);
+  setSpeed(Number(preference('speed',1)) || 1, false);
+
   window.addEventListener('message', event => {
-    if (event.source !== $('original').contentWindow || !event.data?.voicesite || mode !== 'original') return;
-    if (event.data.type === 'anchor' && event.data.token === anchorToken) anchorRequest?.(event.data.anchor);
-    if (event.data.type === 'follow' && typeof event.data.enabled === 'boolean') followChanged(event.data.enabled);
-    if (event.data.type === 'ready') prepare();
-    if (event.data.type === 'words' && event.data.token === preparation && Array.isArray(event.data.words)) acceptWords(event.data.words.filter(w => typeof w.text === 'string' && Number.isInteger(w.sentence)));
-    if (event.data.type === 'read' && Number.isInteger(event.data.index) && viewWords[event.data.index]) viewRead(event.data.index);
+    const data = event.data;
+    if (!snapshot || mode !== 'original' || event.source !== $('original').contentWindow || !data?.voicesite) return;
+    if (data.type === 'anchor' && data.token === anchorToken) anchorRequest?.(data.anchor);
+    if (data.type === 'follow' && typeof data.enabled === 'boolean') followChanged(data.enabled);
+    // A reload creates a fresh frame with no ranges, even while the parent
+    // still has the previous document's words and is playing its audio.
+    if (data.type === 'ready') prepare();
+    if (data.type === 'words' && data.token === preparation && Array.isArray(data.words)) {
+      if (data.words.length > 100_000 || data.words.some(w => typeof w?.text !== 'string' || !w.text || w.text.length > 600 || /\s/u.test(w.text) || !Number.isInteger(w.sentence))) return;
+      acceptWords(data.words,data.limited === true);
+    }
+    if (data.type === 'read' && Number.isInteger(data.index) && viewWords[data.index]) viewRead(data.index);
   });
-  $('original').addEventListener('load', () => { if (mode === 'original') prepare(); });
-  return {reset, capturePosition, setSnapshot(id) {
-    preparation++; preparing = false; snapshot = id; words = []; viewWords = []; toView = []; fromView = [];
-    savedAnchor = null; index = 0; surface?.destroy(); surface = null; invalidate();
-  }, setMode(next) {
-    preparation++; preparing = !!snapshot; mode = next;
-    surface?.destroy(); surface = null;
-    viewWords = []; toView = []; fromView = [];
-    renderSaved(); requestAnimationFrame(prepare);
-  }};
+  $('original').addEventListener('load', prepareMissingOriginal);
+
+  function clearView() {
+    clearTimeout(loadingTimer);
+    preparation++;
+    surface?.destroy();
+    surface = null;
+    viewWords = [];
+    toView = [];
+    fromView = [];
+  }
+
+  function setSnapshot(id,saved) {
+    rememberPosition();
+    bookmark = saved;
+    lastSavedWord = -1;
+    lastSavedView = null;
+    lastSavedTime = 0;
+    hasPosition = false;
+    reset();
+    clearView();
+    snapshot = id;
+    tooLong = false;
+    preparing = false;
+    savedAnchor = null;
+    anchorRequest?.(null);
+    currentWords = [];
+    index = 0;
+    selectNarration([]);
+  }
+
+  function setMode(next) {
+    clearView();
+    mode = next;
+    preparing = !!snapshot;
+    renderSaved();
+    const token = preparation;
+    requestAnimationFrame(() => { if (token === preparation) prepare(); });
+  }
+
+  return {reset, capturePosition, setSnapshot, setMode};
 }

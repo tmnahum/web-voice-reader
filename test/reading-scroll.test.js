@@ -78,6 +78,82 @@ test('reading follows words near viewport edges without repeatedly scrolling or 
   }
 });
 
+function readingFixture(t,html,maxWords) {
+  const dom = new JSDOM(html, {pretendToBeVisual:true, runScripts:'outside-only'});
+  t.after(() => dom.window.close());
+  const view = dom.window, {document} = view;
+  view.Element.prototype.getClientRects = () => [{}];
+  view.Highlight = class extends Set { constructor(...ranges) { super(ranges); } };
+  view.CSS.highlights = new Map();
+  const create = view.eval('(' + readingSurface.toString() + ')');
+  const updates = [];
+  const surface = create(document.body, (words,limited) => updates.push(limited ? 'limited' : words.length), () => {}, undefined, maxWords);
+  return {view,document,updates,surface};
+}
+
+test('an initially hidden article is indexed when the page reveals it', async t => {
+  const {view,document,updates,surface} = readingFixture(t,'<p hidden>One two three.</p>');
+  surface.build();
+  assert.deepEqual(updates,[0]);
+  document.querySelector('p').hidden = false;
+  await Promise.resolve();
+  await new Promise(resolve => view.requestAnimationFrame(resolve));
+  assert.deepEqual(updates,[0,3]);
+  surface.highlight(2,'word');
+  assert.equal([...view.CSS.highlights.get('voicesite-reading')][0].toString(),'three.');
+  surface.destroy();
+});
+
+test('an oversized replacement is not scanned again on every styling change', async t => {
+  const {view,document,updates,surface} = readingFixture(t,'<p hidden>One two three.</p>',2);
+  surface.build();
+  const article = document.querySelector('p');
+  article.hidden = false;
+  await Promise.resolve();
+  await new Promise(resolve => view.requestAnimationFrame(resolve));
+  assert.deepEqual(updates,[0,'limited']);
+  article.classList.add('finished');
+  await Promise.resolve();
+  await new Promise(resolve => view.requestAnimationFrame(resolve));
+  assert.deepEqual(updates,[0,'limited']);
+  surface.destroy();
+});
+
+test('the reader ignores unrelated updates, batches range repairs, and cancels them on teardown', async t => {
+  const {view,document,updates,surface} = readingFixture(t,'<p>One two three.</p><aside aria-hidden="true">News</aside>');
+  const frames = new Map();
+  let requests = 0;
+  view.requestAnimationFrame = fn => { frames.set(++requests,fn); return requests; };
+  view.cancelAnimationFrame = id => frames.delete(id);
+  surface.build();
+  surface.highlight(1,'word');
+  const article = document.querySelector('p');
+  document.querySelector('aside').textContent = 'Other news';
+  await Promise.resolve();
+  assert.equal(requests,0);
+  for (let i = 0; i < 5; i++) {
+    article.textContent = 'One two three.';
+    await Promise.resolve();
+  }
+  assert.equal(requests,1);
+  const repair = frames.get(1);
+  frames.delete(1);
+  repair();
+  const [range] = view.CSS.highlights.get('voicesite-reading');
+  assert.equal(range.startContainer,article.firstChild);
+  assert.equal(range.toString(),'two');
+  assert.deepEqual(updates,[3]);
+  article.textContent = 'One two three.';
+  await Promise.resolve();
+  assert.equal(frames.size,1);
+  surface.destroy();
+  article.textContent = 'After teardown.';
+  document.dispatchEvent(new view.Event('visibilitychange'));
+  await Promise.resolve();
+  assert.equal(frames.size,0);
+  assert.equal(view.CSS.highlights.size,0);
+});
+
 test('view mapping follows article context past removed navigation and repeated words', () => {
   const words = text => text.split(' ').map(text => ({text}));
   const original = words('Home News Read this story now Title Read this story about science today Footer');
@@ -87,4 +163,17 @@ test('view mapping follows article context past removed navigation and repeated 
   assert.deepEqual(mapReadingWords(reader, original), [6, 7, 8, 9, 10, 11, 12]);
   assert.equal(mapped[0], -1);
   assert.deepEqual(mapReadingWords(reader, reader), [0, 1, 2, 3, 4, 5, 6]);
+});
+
+test('a repeated word in a book still follows its distinctive neighbors after navigation is removed',() => {
+  const repeated = {text:'the'};
+  const reader = Array(100_000).fill(repeated);
+  reader[50100] = {text:'lighthouse'};
+  const original = [...Array(200).fill({text:'Menu'}),...reader];
+  const mapped = mapReadingWords(original,reader);
+  assert.equal(mapped[0],-1);
+  assert.equal(mapped[50299],50099);
+  assert.equal(mapped[50300],50100);
+  assert.equal(mapped[50301],50101);
+  assert.equal(mapped.at(-1),99999);
 });

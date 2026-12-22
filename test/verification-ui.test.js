@@ -52,3 +52,27 @@ test('verification dialog gates browser view on admin login, relays scaled point
     assert.equal(window.document.title,'Voicesite');
   } finally { window.close(); }
 });
+
+test('cancelling login never starts a remote browser and changing routes closes an active verification',async () => {
+  const dom = new JSDOM('<title>Archive</title><body></body>',{url:'https://voicesite.example/',runScripts:'outside-only'});
+  const {window} = dom;
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  const requests = [];
+  window.fetch = async path => {requests.push(path);return {ok:false,status:401,json:async()=>({error:'Sign in'})};};
+  window.eval(readFileSync(new URL('../web/verification.js',import.meta.url),'utf8').replace('export function','function'));
+  try {
+    const first = window.verifyCapture(null);
+    assert.equal(window.document.activeElement.type,'password');
+    window.document.querySelector('[data-cancel]').click();
+    await assert.rejects(first,{name:'AbortError'});
+    assert.deepEqual(requests,[]);
+    const controller = new window.AbortController();
+    const second = window.verifyCapture('session',controller.signal);
+    controller.abort();
+    await assert.rejects(second,{name:'AbortError'});
+    assert.deepEqual(requests,['/api/admin/verifications/session','/api/admin/verifications/session/cancel']);
+    assert.equal(window.document.querySelector('dialog'),null);
+    assert.equal(window.document.title,'Archive');
+  } finally {window.close();}
+});

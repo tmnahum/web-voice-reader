@@ -22,7 +22,9 @@ const fakeFetch = async url => {
 
 test('normalization and private network protection', async () => {
   assert.equal(normalizeUrl('example.com/path?q=hello%20world#part'), 'https://example.com/path?q=hello%20world');
-  for (const url of ['file:///etc/passwd','ftp://example.com','https://user:pass@example.com','https://example.com:8080']) assert.throws(() => normalizeUrl(url));
+  assert.equal(normalizeUrl('https://example.com:443/'), 'https://example.com/');
+  assert.equal(normalizeUrl('http://example.com:80/'), 'http://example.com/');
+  for (const url of ['file:///etc/passwd','ftp://example.com','https://user:pass@example.com','https://example.com:8080','https://example.com:80','http://example.com:443']) assert.throws(() => normalizeUrl(url));
   for (const ip of ['127.0.0.1','10.0.0.1','192.168.1.1','169.254.169.254','::1','::ffff:127.0.0.1','100.100.100.100','0.0.0.0']) assert.equal(publicIP(ip), false, ip);
   assert.equal(publicIP('1.1.1.1'), true);
   await assert.rejects(fetchPublic('http://127.0.0.1'), /private/);
@@ -51,7 +53,8 @@ test('capture preserves article, styles, source references, and skips binary ass
   assert.ok(doc.blocks.some(b => b.text === 'Navigation noise'));
   assert.ok(doc.blocks.every(b => doc.originalHtml.includes(`data-read-id="${b.id}"`)));
   assert.equal(doc.assets.saved, 2);
-  assert.deepEqual(calls, ['https://example.com/story','https://example.com/main.css','https://example.com/nested.css','https://example.com/favicon.ico']);
+  assert.equal(calls[0], 'https://example.com/story');
+  assert.deepEqual(calls.slice(1).sort(), ['https://example.com/favicon.ico','https://example.com/main.css','https://example.com/nested.css']);
 });
 
 test('non HTML responses fail clearly', async () => {
@@ -100,11 +103,26 @@ test('API captures, reuses snapshots, creates new versions, and replays safely',
     assert.equal(shellResponse.headers.get('cache-control'), 'no-store');
     const shell = await shellResponse.text();
     const assets = [...shell.matchAll(/(?:src|href)="(\/assets\/[a-f0-9]+\/[^"]+)"/g)].map(m => m[1]);
-    assert.equal(assets.length, 4);
-    for (const asset of assets) {
+    const studio = await (await fetch(origin + '/effect-studio')).text();
+    assets.push(...[...studio.matchAll(/(?:src|href)="(\/assets\/[a-f0-9]+\/[^"]+)"/g)].map(m => m[1]));
+    assert.equal(new Set(assets.map(asset => asset.split('/')[2])).size, 1);
+    for (const name of ['app.js','style.css','base.css','studio.js','studio.css','favicon.png','favicon.svg','icons.svg','listening.webp']) {
+      assert.ok(assets.some(asset => asset.split('#')[0].endsWith('/' + name)), name);
+    }
+    // Relative imports must be published under the same revision as the shell.
+    const pending = new Set(assets.map(asset => asset.split('#')[0]));
+    for (const asset of pending) {
       const response = await fetch(origin + asset);
-      assert.equal(response.status, 200);
+      assert.equal(response.status, 200, asset);
       assert.match(response.headers.get('cache-control'), /immutable/);
+      if (asset.endsWith('.js') || asset.endsWith('.css')) {
+        const code = await response.text();
+        assert.ok(code.length > 100, asset);
+        for (const [, path] of code.matchAll(/(?:from |url\()['"](\.\/[^'"]+\.(?:js|woff2))['"]/g)) {
+          pending.add(new URL(path, response.url).pathname);
+        }
+        continue;
+      }
       assert.ok((await response.arrayBuffer()).byteLength > 100);
     }
     assert.equal((await fetch(origin + '/assets/obsolete/app.js')).status,404);
@@ -201,4 +219,28 @@ test('Cloudflare request noise and CSP nonces do not create versions; real site 
     assert.notEqual(changedScript.id,changedStyle.id);
     assert.equal(store.list(doc.url).length,3);
   } finally {store.close();}
+});
+
+test('shared and circular stylesheets are captured deterministically regardless of response order',async () => {
+  const html = '<link rel="stylesheet" href="/one.css"><link rel="stylesheet" href="/two.css"><link rel="stylesheet" href="/one.css"><p>Some readable text.</p>';
+  async function run(slow) {
+    const calls = [];
+    const doc = await capture('https://example.com/',async url => {
+      const path = new URL(url).pathname;
+      calls.push(path);
+      if (path === '/') return {url,type:'text/html',body:Buffer.from(html)};
+      if (path === '/favicon.ico') throw new Error('No icon');
+      if (path === slow) await new Promise(resolve => setTimeout(resolve,5));
+      return {url,type:'text/css',body:Buffer.from(path === '/one.css'
+        ? '@import "two.css";body{color:black}' : '@import "one.css";p{color:green}')};
+    });
+    assert.deepEqual(calls.sort(),['/','/favicon.ico','/one.css','/two.css']);
+    const page = new JSDOM(doc.originalHtml);
+    const links = [...page.window.document.querySelectorAll('link')];
+    assert.ok(links.every(link => link.href.startsWith('data:text/css;base64,')));
+    assert.equal(links[0].href,links[2].href);
+    page.window.close();
+    return doc.originalHtml;
+  }
+  assert.equal(await run('/one.css'),await run('/two.css'));
 });
