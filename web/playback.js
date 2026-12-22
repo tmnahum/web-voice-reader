@@ -1,4 +1,5 @@
 import { addLinkEcho } from './link-audio.js';
+import { decodeAudio } from './common.js';
 
 // Used when a browser blocks media-element play after the speech request.
 function bufferedClip(context, buffer, offset, rate, onended) {
@@ -36,6 +37,7 @@ function bufferedClip(context, buffer, offset, rate, onended) {
 // One session lasts from a Play or seek gesture through all subsequent clips.
 // Pause is user intent, including while a request or audio decode is pending.
 export function createPlayback(speed, onChange, showError) {
+  const controller = new AbortController();
   let context, audio, finishClip;
   let paused = false, closed = false;
 
@@ -68,6 +70,7 @@ export function createPlayback(speed, onChange, showError) {
       await media.play();
     } catch (error) {
       if (closed || paused) return;
+      if (error.name === 'NotSupportedError') throw new Error('This audio format could not be played. Try another browser.');
       if (error.name !== 'NotAllowedError' || context?.state !== 'running') {
         paused = true;
         showError('Press Play to resume audio.');
@@ -81,8 +84,8 @@ export function createPlayback(speed, onChange, showError) {
     }
   }
 
-  async function playClip(result, words, chunk, seekIndex) {
-    const bytes = Uint8Array.from(atob(result.audio), c => c.charCodeAt(0));
+  async function playClip(result, words, chunk, seekIndex, seekFraction) {
+    const bytes = decodeAudio(result.audio);
     const wav = new Blob([addLinkEcho(bytes, result.words, words, chunk.start)], {type:'audio/wav'});
     const url = URL.createObjectURL(wav);
     const media = new Audio();
@@ -100,7 +103,9 @@ export function createPlayback(speed, onChange, showError) {
       if (closed) return;
       chunk.duration = media.duration;
       media.playbackRate = speed;
-      if (seekIndex !== undefined) {
+      if (Number.isFinite(seekFraction)) {
+        media.currentTime = Math.min(seekFraction * media.duration, Math.max(0,media.duration - .01));
+      } else if (seekIndex !== undefined) {
         const timing = result.words.find(word => word.index >= seekIndex - chunk.start);
         if (timing) media.currentTime = timing.start;
       }
@@ -108,6 +113,10 @@ export function createPlayback(speed, onChange, showError) {
         if (audio !== media || media.ended || closed) return;
         paused = media.paused;
         onChange();
+      };
+      // Hidden tabs may suspend animation frames while audio keeps playing.
+      media.ontimeupdate = () => {
+        if (document.hidden && audio === media && !closed && !paused) onChange();
       };
       media.onended = ended.resolve;
       media.onerror = () => ended.resolve(new Error('Audio could not play. Press Play to retry.'));
@@ -118,7 +127,7 @@ export function createPlayback(speed, onChange, showError) {
       const failure = await ended.promise;
       if (failure instanceof Error) throw failure;
     } finally {
-      media.onplay = media.onpause = media.onended = media.onerror = null;
+      media.onplay = media.onpause = media.onended = media.onerror = media.ontimeupdate = null;
       audio?.pause();
       audio = null;
       finishClip = null;
@@ -127,6 +136,7 @@ export function createPlayback(speed, onChange, showError) {
   }
 
   return {
+    signal:controller.signal,
     get paused() { return paused; },
     get ready() { return !!audio; },
     get currentTime() { return audio?.currentTime; },
@@ -137,6 +147,7 @@ export function createPlayback(speed, onChange, showError) {
     toggle, playClip,
     close() {
       closed = true;
+      controller.abort();
       audio?.pause();
       finishClip?.();
       context?.close().catch(() => {});

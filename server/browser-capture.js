@@ -35,11 +35,13 @@ export function isChallenge({status, headers = {}, title = '', text = ''}) {
 }
 
 export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR || 'data/browser-state', launch, createProxy = createBrowserProxy, createDisplay = virtualDisplay, timeoutMs = 60000, verificationManager = verifications, resolveAddress = publicAddress, challengeWaitMs = 8000, pollMs = 1000} = {}) {
-  // One live fallback at a time: bounded CPU/memory and stable per-site state.
+  // Keep the number of live desktops bounded, including verification handoffs.
   const pending = new Map();
   const desktops = !launch && createDesktopPool({directory:resolve(directory), createProxy, createDisplay});
-  function browserCapture(input, limit = Infinity, {manual = false} = {}) {
-    const key = normalizeUrl(input);
+  const requestKey = (url, interactive) => (interactive ? 'admin:' : 'anonymous:') + normalizeUrl(url);
+  function browserCapture(input, limit = Infinity, {manual = false, interactive = true, signal} = {}) {
+    const key = requestKey(input, interactive);
+    if (manual && !interactive) return Promise.reject(new Error('Interactive capture requires admin access.'));
     const previous = pending.get(key);
     if (previous) {
       if (previous.verification?.status === 'waiting') return Promise.reject(new VerificationRequired(previous.verification.id));
@@ -47,23 +49,29 @@ export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR 
       if (!previous.verification && !previous.finished) return previous.publicTask;
       return previous.task.finally(() => { if (pending.get(key) === previous) pending.delete(key); });
     }
-    if ([...pending.values()].some(job => !job.finished)) return Promise.reject(new Error('A browser capture is already in progress. Please try again shortly.'));
-    const job = {};
+    if ([...pending.values()].some(job => !job.finished)) {
+      return Promise.reject(Object.assign(new Error('A browser capture is already in progress. Please try again shortly.'),{status:429}));
+    }
+    const job = {controller:new AbortController()};
+    signal = signal ? AbortSignal.any([signal,job.controller.signal]) : job.controller.signal;
     pending.set(key, job);
     let notifyVerification;
     const needsVerification = new Promise((_, reject) => { notifyVerification = reject; });
     const task = Promise.resolve().then(async () => {
       const url = normalizeUrl(input);
+      signal.throwIfAborted();
       await resolveAddress(new URL(url).hostname);
       const started = Date.now();
       logEvent('browser.started', {url:logUrl(url)});
       let proxy, display, browser, context, timer, desktop, page, responseHandler;
+      const cancel = () => { void page?.close?.().catch(() => {}); };
       try {
+        signal?.throwIfAborted();
         const origin = new URL(url).origin;
         const profileName = createHash('sha256').update(origin).digest('hex');
         const statePath = resolve(directory, profileName + '.json');
         if (desktops) {
-          desktop = await desktops.acquire(origin, profileName);
+          desktop = await desktops.acquire(origin, profileName, {ephemeral:!interactive});
           ({proxy, context, page} = desktop);
         } else {
           proxy = await createProxy();
@@ -76,7 +84,7 @@ export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR 
             args:['--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
           });
           let storageState;
-          try { storageState = JSON.parse(await readFile(statePath, 'utf8')); }
+          try { if (interactive) storageState = JSON.parse(await readFile(statePath, 'utf8')); }
           catch (error) { if (error.code !== 'ENOENT') logEvent('browser.state_unavailable', {url:logUrl(url)}); }
           context = await browser.newContext({storageState, viewport:{width:1280,height:900}, locale:'en-US', serviceWorkers:'block', acceptDownloads:false});
           await context.route('**/*', route => {
@@ -90,6 +98,8 @@ export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR 
           page = await context.newPage();
           context.on('page', popup => { if (popup !== page) void popup.close().catch(() => {}); });
         }
+        signal?.throwIfAborted();
+        signal?.addEventListener('abort',cancel,{once:true});
         let lastResponse = {status:0, headers:{}};
         responseHandler = response => {
           if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) {
@@ -106,14 +116,17 @@ export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR 
         let deadline = Date.now() + timeoutMs;
         let signature, stableSince = 0;
         while (Date.now() < deadline) {
-          await delay(pollMs);
+          await delay(pollMs,undefined,{signal});
           let state;
           try { state = await page.evaluate(inspectRenderedPage); }
           catch (error) { if (timedOut || page.isClosed()) throw error; continue; }
           const challenged = isChallenge({...lastResponse, ...state});
           const stillRendering = state.ready === false && !state.blocked;
           if (manual || challenged || (stillRendering && Date.now() - started >= 15000)) {
-            if (!job.verification && (manual || Date.now() - started >= challengeWaitMs)) {
+            if (!interactive && ((!challenged && stillRendering) || Date.now() - started >= challengeWaitMs)) {
+              throw new Error('This site needs a browser review. An administrator can use Wait for page.');
+            }
+            if (interactive && !job.verification && (manual || Date.now() - started >= challengeWaitMs)) {
               job.verification = verificationManager.create(url, page, challenged ? 'verification' : 'rendering');
               deadline = job.verification.expiresAt;
               clearTimeout(timer);
@@ -145,8 +158,8 @@ export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR 
             logEvent('browser.snapshot_too_large', {bytes:body.length, limit});
             throw new Error('The resource exceeds the capture size limit.');
           }
-          // Save only this isolated anonymous context; never use a personal browser profile.
-          if (!desktop) {
+          // Persist only the service-owned administrator context.
+          if (!desktop && interactive) {
             await mkdir(directory, {recursive:true, mode:0o700});
             const temporary = `${statePath}.${randomUUID()}.tmp`;
             await writeFile(temporary, JSON.stringify(await context.storageState()), {mode:0o600});
@@ -163,10 +176,11 @@ export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR 
         verificationManager.finish(job.verification, job.verification?.status === 'cancelled' ? 'cancelled' : 'failed');
         logEvent('browser.failed', {url:logUrl(url), durationMs:Date.now() - started, errorType:error.name});
         // Browser exceptions can contain internal paths and raw URLs; keep them server-side.
-        if (/^(The (browser received HTTP|resource exceeds|page did not finish)|This site is blocking)/.test(error.message)) throw error;
+        if (/^(The (browser received HTTP|resource exceeds|page did not finish)|This site (is blocking|needs a browser review))/.test(error.message)) throw error;
         throw new Error('The browser could not capture this page. It may still require verification or be unavailable.');
       } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort',cancel);
         if (responseHandler) page?.off?.('response', responseHandler);
         if (desktop) {
           await desktops.release(desktop);
@@ -187,26 +201,32 @@ export function createBrowserCapture({directory = process.env.BROWSER_STATE_DIR 
     job.publicTask = Promise.race([task, needsVerification]);
     return job.publicTask;
   }
-  browserCapture.close = () => desktops?.close();
-  browserCapture.has = url => pending.has(normalizeUrl(url));
+  browserCapture.close = async () => {
+    const jobs = [...pending.values()];
+    for (const job of jobs) job.controller.abort();
+    await Promise.allSettled(jobs.map(job => job.task));
+    pending.clear();
+    await desktops?.close();
+  };
+  browserCapture.has = (url,interactive = true) => pending.has(requestKey(url,interactive));
   return browserCapture;
 }
 
 const browserCapture = createBrowserCapture();
 export const closeCaptureBrowser = () => browserCapture.close();
-export function createPageFetcher({fetcher = fetchPublic, browser = browserCapture} = {}) {
-  return async (url, limit = Infinity, mode = 'auto') => {
-    if (mode === 'html') return fetcher(url, limit);
+export function createPageFetcher({fetcher = fetchPublic, browser = browserCapture, inspect = needsRendering} = {}) {
+  return async (url, limit = Infinity, mode = 'auto', {interactive = true, signal} = {}) => {
+    if (mode === 'html') return fetcher(url, limit, signal);
     if (mode === 'browser') {
       if (process.env.BROWSER_CAPTURE === '0') throw new Error('Browser capture is disabled.');
-      return browser(url,limit,{manual:true});
+      return browser(url,limit,{manual:true, interactive, signal});
     }
-    if (browser.has?.(url)) return browser(url, limit);
+    if (browser.has?.(url,interactive)) return browser(url, limit, {interactive,signal});
     try {
-      const response = await fetcher(url, limit);
-      if (process.env.BROWSER_CAPTURE !== '0' && needsRendering(response)) {
+      const response = await fetcher(url, limit, signal);
+      if (process.env.BROWSER_CAPTURE !== '0' && await inspect(response,signal)) {
         logEvent('capture.browser_render', {url:logUrl(url)});
-        return browser(url,limit);
+        return browser(url,limit,{interactive,signal});
       }
       return response;
     }
@@ -215,7 +235,7 @@ export function createPageFetcher({fetcher = fetchPublic, browser = browserCaptu
       // Retry challenge responses and plain 403 blocks, but respect ordinary rate limiting.
       if (error.httpStatus !== 403 && !error.challenged) throw error;
       logEvent('capture.browser_fallback', {url:logUrl(url), status:error.httpStatus});
-      return browser(url, limit);
+      return browser(url, limit,{interactive,signal});
     }
   };
 }

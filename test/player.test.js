@@ -1,11 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { createPlayer } from '../web/player.js';
 
-async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timings, status = 'complete'} = {}) {
-  const dom = new JSDOM(`<article id="reader">Title Hello world</article><iframe id="original"></iframe>${['play', 'follow-narration', 'generate-speech', 'toast', 'read-time', 'voice', 'speed-presets', 'speed', 'slower', 'faster'].map(id => `<button id="${id}"></button>`).join('')}`);
+async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, seekDuringRegistration, timings, status = 'complete'} = {}) {
+  const dom = new JSDOM(readFileSync(new URL('../web/index.html',import.meta.url),'utf8'));
+  dom.window.document.getElementById('viewer').hidden = false;
+  dom.window.document.getElementById('reader').hidden = false;
+  dom.window.document.getElementById('reader').textContent = 'Title Hello world';
   if (audioContext) dom.window.AudioContext = class { constructor() { return audioContext; } };
+  if (mediaSession) {
+    Object.defineProperty(dom.window.navigator,'mediaSession',{value:mediaSession});
+    dom.window.MediaMetadata = class { constructor(value) { Object.assign(this,value); } };
+    dom.window.document.getElementById('header-title').textContent = 'Seaside';
+  }
   const clips = [], frames = new Map(), requests = [];
   let finishRegistration;
   let frameId = 0;
@@ -59,7 +68,7 @@ async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timing
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
   }
   t.after(() => dom.window.close());
-  const player = createPlayer();
+  const player = createPlayer(undefined,saveProgress);
   player.setSnapshot('page');
   const original = dom.window.document.getElementById('original');
   original.dispatchEvent(new dom.window.Event('load'));
@@ -98,8 +107,8 @@ async function setup(t, {audioContext, earlyPlay, seekDuringRegistration, timing
 async function flush() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
 
 function assertPaused(button) {
-  assert.equal(button.textContent, '▶ Play');
-  assert.equal(button.getAttribute('aria-label'), 'Read aloud');
+  assert.equal(button.textContent.trim(), 'Play');
+  assert.equal(button.getAttribute('aria-label'), 'Play narration');
 }
 
 test('external pause and resume synchronize the button and its next action', async t => {
@@ -117,6 +126,56 @@ test('external pause and resume synchronize the button and its next action', asy
   await button.onclick();
   assert.equal(clips[0].paused, true);
   assertPaused(button);
+});
+
+test('device media controls seek across clips, handle pause and release the page on navigation',async t => {
+  const actions = {};
+  const mediaSession = {
+    setActionHandler(action,handler) {
+      if (action === 'stop') throw new Error('unsupported');
+      actions[action] = handler;
+    },
+    setPositionState(value) { this.position = value; },
+  };
+  const {player,clips,button,requests} = await setup(t,{mediaSession});
+  assert.equal(mediaSession.metadata.title,'Seaside');
+  assert.match(mediaSession.metadata.artist,/Bella/);
+  assert.equal(mediaSession.playbackState,'playing');
+  assert.equal(mediaSession.position.duration,1 + 1/3);
+  actions.pause();
+  await flush();
+  assertPaused(button);
+  assert.equal(mediaSession.playbackState,'paused');
+  actions.seekto({seekTime:1.2});
+  assert.equal(clips.length,1);
+  actions.play();
+  await flush();
+  assert.equal(clips.length,2);
+  assert.equal(clips[1].paused,false);
+  assert.match(requests.at(-1).url,/chunks\/1$/);
+  document.getElementById('faster').click();
+  assert.equal(mediaSession.position.playbackRate,1.1);
+  actions.seekbackward({seekOffset:10});
+  await flush();
+  assert.match(requests.at(-1).url,/chunks\/0$/);
+  player.setSnapshot(null);
+  assert.equal(mediaSession.metadata,null);
+  assert.equal(mediaSession.playbackState,'none');
+  assert.equal(mediaSession.position,undefined);
+  assert.ok(Object.values(actions).every(action => action === null));
+});
+
+test('hidden tabs keep time and remember the next clip without animation frames',async t => {
+  const bookmarks = [];
+  const {clips,button} = await setup(t,{saveProgress:(id,point) => bookmarks.push({id,point})});
+  Object.defineProperty(document,'hidden',{value:true});
+  clips[0].finish();
+  await flush();
+  clips[1].currentTime = .6;
+  clips[1].ontimeupdate();
+  assert.equal(document.getElementById('seek').value,'1.6');
+  await button.onclick();
+  assert.deepEqual(bookmarks.at(-1),{id:'page',point:{view:'original',index:1,length:2}});
 });
 
 test('ending a chunk continues playback and ignores events from the old clip', async t => {
@@ -366,4 +425,93 @@ test('late polling cannot undo a save and polling stops at completion', async t 
   await runTimer();
   assert.equal(save.textContent, '✓ Audio saved');
   assert.equal(timers.size, 0);
+});
+
+test('a full save re-registers a missing rendition once without interrupting playback',async t => {
+  const {clips,requests} = await setup(t,{status:'idle'});
+  const send = globalThis.fetch;
+  const save = document.getElementById('generate-speech');
+  const attempts = [];
+  globalThis.fetch = (url,options) => {
+    attempts.push(url);
+    if (!url.endsWith('/generate')) return send(url,options);
+    if (attempts.length === 1) return {ok:false,status:404,json:async () => ({error:'Saved speech not found.'})};
+    return {ok:true,json:async () => ({id:'test',status:'complete',chunks:[{start:0},{start:1}]})};
+  };
+  await save.onclick();
+  assert.deepEqual(attempts,['/api/speech-renditions/test/generate','/api/snapshots/page/speech-renditions','/api/speech-renditions/test/generate']);
+  assert.equal(requests.at(-1).body.view,'original');
+  assert.equal(save.textContent,'✓ Audio saved');
+  assert.equal(clips.length,1);
+  assert.equal(clips[0].paused,false);
+});
+
+test('a missing rendition is registered again at the next clip without losing playback', async t => {
+  const {button,clips,requests} = await setup(t);
+  const send = globalThis.fetch;
+  let lost = true;
+  globalThis.fetch = (url,options) => {
+    if (lost && url.endsWith('/chunks/1')) {
+      lost = false;
+      return {ok:false,status:404,json:async () => ({error:'Saved speech not found.'})};
+    }
+    return send(url,options);
+  };
+  clips[0].finish();
+  await flush();
+  assert.equal(requests.at(-2).body.playbackWord,1);
+  assert.equal(clips.length,2);
+  assert.equal(clips[1].paused,false);
+  assert.equal(button.getAttribute('aria-label'),'Pause reading');
+});
+
+test('temporary speech overload respects retry and leaving cancels a pending retry',async t => {
+  const {clips,player,runTimer,timers,message} = await setup(t);
+  const send = globalThis.fetch;
+  let delayed = 0;
+  globalThis.fetch = (url,options) => {
+    if (url.endsWith('/chunks/1') && ++delayed !== 2) {
+      return {ok:false,status:429,headers:{get:()=> '5'},json:async () => ({error:'Busy'})};
+    }
+    return send(url,options);
+  };
+  clips[0].finish();
+  await flush();
+  assert.equal(delayed,1);
+  assert.equal(timers.size,1);
+  runTimer();
+  await flush();
+  assert.equal(delayed,2);
+  assert.equal(clips.length,2);
+  message({type:'read',index:1});
+  await flush();
+  assert.equal(delayed,3);
+  assert.equal(timers.size,1);
+  player.setSnapshot(null);
+  await flush();
+  assert.equal(timers.size,0);
+  assert.equal(clips.length,2);
+});
+
+test('paused seeking changes position without starting a clip and active seeking resumes immediately',async t => {
+  const {button,clips} = await setup(t);
+  const seek = document.getElementById('seek');
+  const move = fraction => {
+    seek.value = Number(seek.max)*fraction;
+    seek.oninput();
+    seek.onchange();
+  };
+  await button.onclick();
+  move(.5);
+  await flush();
+  assertPaused(button);
+  assert.equal(clips.length,1);
+  button.click();
+  await flush();
+  assert.ok(Math.abs(clips[1].currentTime - 2/3) < .01);
+  move(.25);
+  await flush();
+  assert.equal(clips[1].paused,true);
+  assert.ok(!clips[2].paused);
+  assert.ok(Math.abs(clips[2].currentTime - 1/3) < .01);
 });

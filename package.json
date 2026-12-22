@@ -7,13 +7,18 @@
     "dev": "node --watch server/index.js",
     "start": "node server/index.js",
     "test": "node --test test/*.test.js",
-    "build:extension": "node scripts/build-extension.mjs"
+    "build:extension": "node scripts/build-extension.mjs",
+    "test:browser": "node --test test/browser.test.mjs",
+    "test:load": "node scripts/load-check.mjs",
+    "test:model": "node --test test/model.test.mjs",
+    "test:captures": "node scripts/capture-check.mjs"
   },
   "engines": {
     "node": ">=24"
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
+    "compression": "^1.8.2",
     "dompurify": "^3.4.17",
     "express": "^5.3.0",
     "ipaddr.js": "^2.5.0",
@@ -23,5 +28,8 @@
     "postcss": "^8.5.30",
     "postcss-value-parser": "^4.2.0",
     "undici": "^8.12.1"
+  },
+  "devDependencies": {
+    "axe-core": "^4.14.1"
   }
 }

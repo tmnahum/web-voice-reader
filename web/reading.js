@@ -1,7 +1,8 @@
 // Runs in both the clean reader and the sandboxed saved page. No parent DOM access.
-export function readingSurface(root, onWords, onClick, onFollowChange = () => {}) {
+export function readingSurface(root, onWords, onClick, onFollowChange = () => {}, maxWords = Infinity) {
   let words = [], ranges = [], sentence = 0, previousBlock, lastHighlight, lastScroll = -Infinity;
   const view = root.ownerDocument.defaultView;
+  let byNode = new WeakMap();
   const highlightedImages = new Set();
   let following = true, activeIndex = -1, activeMode = 'word', pointerDown = false;
   function setFollowing(value) {
@@ -55,26 +56,45 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
   function build(imageText = Object.create(null)) {
     highlight(-1, 'word');
     lastHighlight = null; words = []; ranges = []; sentence = 0; previousBlock = null;
+    byNode = new WeakMap();
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
     let node;
     while ((node = walker.nextNode())) {
-      const element = node.nodeType === 3 ? node.parentElement : node;
-      if (element.closest('script,style,noscript,textarea,input,select,button,[hidden],[aria-hidden="true"],svg,.article-meta,.article-end')) continue;
       const isImage = node.nodeType === 1 && node.tagName === 'IMG';
       if (node.nodeType !== 3 && !isImage) continue;
+      if (!isImage && !/\S/u.test(node.data)) continue;
+      const element = isImage ? node : node.parentElement;
+      if (element.closest('script,style,noscript,textarea,input,select,button,[hidden],[aria-hidden="true"],svg,.article-meta,.article-end')) continue;
       if (isImage && element.closest('[role="presentation"],[role="none"]')) continue;
       if (!element.getClientRects().length || getComputedStyle(element).visibility === 'hidden' || getComputedStyle(element).display === 'none') continue;
       const text = isImage ? imageReading(node, imageText[imageSource(node)]) : node.textContent;
       const block = element.closest('p,li,h1,h2,h3,h4,h5,h6,blockquote,figcaption,td,pre,div,article') || root;
       if (block !== previousBlock || isImage) sentence++;
       previousBlock = block;
+      const first = words.length;
+      const link = !!element.closest('a[href]');
       for (const match of text.matchAll(/\S+/gu)) {
-        const range = document.createRange();
-        if (isImage) range.selectNode(node); else { range.setStart(node, match.index); range.setEnd(node, match.index + match[0].length); }
-        ranges.push({range, image: isImage ? node : null});
-        words.push({text: match[0], sentence, link: !!element.closest('a[href]')});
+        // Long unspaced passages and URLs must fit the worker's input limit
+        // without splitting a surrogate pair or losing their DOM offsets.
+        const end = match.index + match[0].length;
+        for (let start = match.index; start < end;) {
+          if (words.length === maxWords) {
+            words = []; ranges = []; byNode = new WeakMap();
+            onWords(words,true);
+            return;
+          }
+          let at = Math.min(start + 450, end);
+          if (at < end && /[\uDC00-\uDFFF]/.test(text[at])) at--;
+          const range = document.createRange();
+          if (isImage) range.selectNode(node);
+          else { range.setStart(node, start); range.setEnd(node, at); }
+          ranges.push({range, image:isImage ? node : null});
+          words.push({text:text.slice(start,at), sentence, link});
+          start = at;
+        }
         if (/[.!?][”’"')\]]*$/.test(match[0])) sentence++;
       }
+      if (first < words.length) byNode.set(node, {first,end:words.length});
       if (isImage) sentence++;
     }
     onWords(words);
@@ -103,7 +123,7 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     const top = view.visualViewport?.offsetTop || 0;
     // Leave space for the top header and bottom reading controls. Move the
     // active line into the middle rather than nudging on every spoken word.
-    if (rect.top < top + 55 || Math.min(rect.bottom, rect.top + 40) > top + height - Math.max(110, height * .2)) {
+    if (rect.top < top + 62 || Math.min(rect.bottom, rect.top + 40) > top + height - Math.max(125, height * .2)) {
       view.scrollBy({top:rect.top - top - height * .4, behavior});
       lastScroll = view.performance.now();
     }
@@ -113,12 +133,12 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     const key = `${mode}:${index}`;
     if (key === lastHighlight) return;
     lastHighlight = key;
-    CSS.highlights?.delete('voicesite-reading');
+    view.CSS?.highlights?.delete('voicesite-reading');
     for (const image of highlightedImages) image.classList.remove('voicesite-image-reading');
     highlightedImages.clear();
     if (mode === 'none' || !words[index]) return;
     const selected = mode === 'sentence' ? ranges.filter((_, i) => words[i].sentence === words[index].sentence) : [ranges[index]];
-    if (typeof Highlight !== 'undefined') CSS.highlights.set('voicesite-reading', new Highlight(...selected.map(x => x.range)));
+    if (view.Highlight && view.CSS?.highlights) view.CSS.highlights.set('voicesite-reading', new view.Highlight(...selected.map(x => x.range)));
     for (const {image} of selected) {
       if (!image) continue;
       highlightedImages.add(image);
@@ -127,15 +147,32 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     keepInView(ranges[index].range);
   }
   function click(event) {
-    if (event.target.closest?.('a[href], area[href]')) return;
-    if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || !getSelection().isCollapsed) return;
-    const index = ranges.findIndex(({range, image}) => image === event.target || [...range.getClientRects()].some(r => event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom));
+    if (event.target.closest?.('a[href],area[href],button,select,textarea,input,label,[role="button"],[contenteditable="true"]')) return;
+    if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !view.getSelection()?.isCollapsed) return;
+    const {clientX:x,clientY:y} = event;
+    const contains = ({range}) => [...range.getClientRects()].some(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+    let index = byNode.get(event.target)?.first ?? -1;
+    if (index < 0 && (document.caretPositionFromPoint || document.caretRangeFromPoint)) {
+      const caret = document.caretPositionFromPoint?.(x,y) ?? document.caretRangeFromPoint?.(x,y);
+      const span = byNode.get(caret?.offsetNode ?? caret?.startContainer);
+      if (!span) return;
+      const offset = caret.offset ?? caret.startOffset;
+      let lo = span.first, hi = span.end;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (ranges[mid].range.endOffset < offset) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo < span.end && contains(ranges[lo])) index = lo;
+    } else if (index < 0) index = ranges.findIndex(contains);
     if (index < 0) return;
     event.preventDefault(); event.stopPropagation(); onClick(index);
   }
   root.addEventListener('click', click, true);
   function anchor() {
     const height = view.innerHeight;
+    const first = ranges[0]?.range.getBoundingClientRect();
+    if (first && first.top >= 0 && first.top < 55 && !view.scrollY) return {index:0,top:0,atTop:true};
     const index = ranges.findIndex(({range}) => {
       const rect = range.getBoundingClientRect();
       return rect.height && rect.top >= 55 && rect.top < height;
@@ -143,6 +180,10 @@ export function readingSurface(root, onWords, onClick, onFollowChange = () => {}
     return index < 0 ? null : {index, top:ranges[index].range.getBoundingClientRect().top};
   }
   function restore(anchor) {
+    if (anchor?.atTop) {
+      if (view.scrollY) view.scrollTo({top:0,behavior:'instant'});
+      return;
+    }
     const range = ranges[anchor?.index]?.range;
     if (!range) return;
     let element = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
@@ -210,6 +251,26 @@ export function readingProgress(wordCount, chunks, index = 0, position = null, c
   return {current:completed ? total : Math.min(current, total), total, estimated};
 }
 
+// Keep the target inside the selected part when an estimate is replaced by
+// its actual duration. A seek into an ungenerated clip should not drift into
+// adjacent clips as more audio becomes available.
+export function seekPoint(wordCount, chunks, seconds) {
+  const parts = chunks?.length ? chunks : [{start:0}];
+  let remaining = Math.max(0, seconds);
+  for (const [i, part] of parts.entries()) {
+    const count = (parts[i + 1]?.start ?? wordCount) - part.start;
+    const duration = Number.isFinite(part.duration) && part.duration >= 0 ? part.duration : count / 3;
+    if (remaining < duration || i === parts.length - 1) {
+      const fraction = duration ? Math.min(1, remaining / duration) : 0;
+      return {
+        index:part.start + Math.max(0, Math.min(count - 1, Math.floor(count * fraction))),
+        fraction, position:{chunk:i, time:fraction * duration},
+      };
+    }
+    remaining -= duration;
+  }
+}
+
 export function formatReadingTime(seconds) {
   const value = Math.max(0, Math.floor(seconds));
   const hours = Math.floor(value / 3600), minutes = Math.floor(value / 60) % 60;
@@ -227,7 +288,27 @@ export function mapReadingWords(source, target) {
   });
   return source.map((word, i) => {
     let best = -1, score = -Infinity;
-    for (const candidate of occurrences.get(word.text) || []) {
+    let candidates = occurrences.get(word.text) || [];
+    // Common words can have thousands of matches. Look near the proportional
+    // position and use less frequent neighbors to recover displaced passages.
+    if (candidates.length > 48) {
+      const expected = i * target.length / source.length;
+      let lo = 0, hi = candidates.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (candidates[mid] < expected) lo = mid + 1;
+        else hi = mid;
+      }
+      candidates = candidates.slice(Math.max(0,lo - 6), lo + 6);
+      for (let delta = -4; delta <= 4; delta++) {
+        const neighbors = occurrences.get(source[i + delta]?.text);
+        if (!neighbors || neighbors.length > 6) continue;
+        for (const neighbor of neighbors) {
+          if (target[neighbor - delta]?.text === word.text) candidates.push(neighbor - delta);
+        }
+      }
+    }
+    for (const candidate of candidates) {
       let value = 0;
       for (let offset = -4; offset <= 4; offset++) {
         if (source[i + offset] && source[i + offset].text === target[candidate + offset]?.text) value += 5 - Math.abs(offset);

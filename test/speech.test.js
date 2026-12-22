@@ -91,3 +91,77 @@ test('latest playback chunks jump ahead of queued background and stale lookahead
     assert.equal(started.length,5);
   } finally { speech.close(); }
 });
+
+async function speechFixture(options = {}) {
+  const {EventEmitter} = await import('node:events');
+  const {PassThrough,Writable} = await import('node:stream');
+  const workers = [], started = [];
+  const speech = createSpeech({...options,spawnWorker() {
+    const child = new EventEmitter();
+    workers.push(child);
+    child.stdout = new PassThrough();
+    child.stdin = new Writable({write(data,_,callback){ started.push(JSON.parse(data)); callback(); }});
+    child.kill = () => {child.killed = true;}; // A hung worker may never emit exit.
+    return child;
+  }});
+  const finish = (result = {audio:'wave',words:[]}) => workers.at(-1).stdout.write(JSON.stringify(result)+'\n');
+  return {speech,workers,started,finish};
+}
+
+test('one speech worker shares a passage across requests and drops abandoned queued work',async t => {
+  const {speech,started,finish} = await speechFixture({capacity:1});
+  t.after(() => speech.close());
+  const one = new AbortController(), two = new AbortController();
+  const input = {voice:'af_bella',text:'Listen.'};
+  const a = speech.generate({...input,unused:'dropped'},one.signal);
+  const b = speech.generate({text:input.text,voice:input.voice});
+  const c = speech.generate({...input,text:'Queued'},two.signal);
+  await assert.rejects(speech.generate({...input,text:'Overflow'}),{status:429});
+  one.abort(); two.abort();
+  await assert.rejects(a,{name:'AbortError'});
+  await assert.rejects(c,{name:'AbortError'});
+  finish();
+  assert.equal((await b).audio,'wave');
+  assert.equal((await speech.generate(input)).audio,'wave');
+  assert.deepEqual(started,[input]);
+});
+
+test('the speech cache keeps a bounded amount of audio and skips oversized clips',async t => {
+  const {speech,started,finish} = await speechFixture({cacheBytes:44});
+  t.after(() => speech.close());
+  const input = text => ({voice:'af_bella',text});
+  async function generate(text,audio = 'wave') {
+    const result = speech.generate(input(text));
+    finish({audio,words:[]});
+    assert.equal((await result).audio,audio);
+  }
+  await generate('First');
+  await generate('Second');
+  await generate('Large','w'.repeat(60));
+  await generate('Large','w'.repeat(60));
+  assert.equal((await speech.generate(input('Second'))).audio,'wave');
+  await generate('First');
+  assert.deepEqual(started.map(job => job.text),['First','Second','Large','Large','First']);
+});
+
+test('hung speech worker settles every request and the next worker can recover',async t => {
+  const {speech,workers,finish} = await speechFixture({timeoutMs:20});
+  t.after(() => speech.close());
+  const input = {voice:'am_eric',text:'Try again.'};
+  await Promise.all([
+    assert.rejects(speech.generate(input),{status:503}),
+    assert.rejects(speech.generate({...input,text:'Later'}),{status:503}),
+  ]);
+  assert.equal(workers[0].killed,true);
+  const recovered = speech.generate(input);
+  workers[0].emit('exit',1);
+  finish();
+  assert.equal((await recovered).audio,'wave');
+  assert.equal(workers.length,2);
+  const failed = speech.generate({...input,text:'Unpronounceable'});
+  finish({error:'internal/path/to/model'});
+  await assert.rejects(failed,error => !error.message.includes('internal') && /narrated/.test(error.message));
+  const last = speech.generate({...input,text:'Stopping'});
+  speech.close();
+  await assert.rejects(last,{status:503});
+});

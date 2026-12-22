@@ -1,16 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { appFixture } from './web-fixture.js';
 import { JSDOM } from 'jsdom';
 import { createApp } from '../server/index.js';
 
 test('appearance controls survive audio setup failure and remember the theme', () => {
-  const dom = new JSDOM(readFileSync(new URL('../web/index.html', import.meta.url), 'utf8'), {url:'http://localhost/', runScripts:'outside-only'});
+  const dom = appFixture({
+    beforeLoad:window => window.localStorage.setItem('voicesite.darkMode', 'true'),
+    player:() => { throw new Error('Audio unavailable'); },
+  });
   try {
-    dom.window.localStorage.setItem('voicesite.darkMode', 'true');
-    const script = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
-    dom.window.createPlayer = () => { throw new Error('Audio unavailable'); };
-    assert.throws(() => dom.window.eval(script), /Audio unavailable/);
+    assert.equal(dom.window.document.querySelector('.control-bubble').hidden, true);
+    assert.equal(dom.window.document.getElementById('home').hidden, false);
     const button = dom.window.document.getElementById('dark-mode');
     assert.equal(button.previousElementSibling.id, 'reader-mode');
     assert.equal(button.getAttribute('aria-pressed'), 'true');

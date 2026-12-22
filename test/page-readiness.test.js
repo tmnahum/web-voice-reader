@@ -100,3 +100,16 @@ test('rendered captures retain the browser theme preference', async () => {
   const doc = await capture('https://example.com/',async () => ({...response('<p>Saved in the source dark theme.</p>'),rendered:true,colorScheme:'dark'}));
   assert.equal(doc.capturedColorScheme,'dark');
 });
+
+test('rendered pages have stable markup across captures and preserve similarly named source attributes',() => {
+  const dom = new JSDOM('<title>Story</title><main><post-card data-vs-archive-0-style="author-value">Stable text</post-card></main>',{url:'https://example.com/',runScripts:'outside-only'});
+  try {
+    const serialize = dom.window.eval(`(${serializeRenderedPage.toString()})`);
+    const html = serialize();
+    assert.equal(serialize(),html);
+    assert.match(html,/data-vs-archive-0-style="author-value"/);
+    assert.match(html,/data-vs-archive-1-style/);
+    dom.window.document.querySelector('post-card').remove();
+    assert.doesNotMatch(serialize(),/@layer vs-/);
+  } finally {dom.window.close();}
+});

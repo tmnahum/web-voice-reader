@@ -88,3 +88,16 @@ test('view mapping follows article context past removed navigation and repeated 
   assert.equal(mapped[0], -1);
   assert.deepEqual(mapReadingWords(reader, reader), [0, 1, 2, 3, 4, 5, 6]);
 });
+
+test('a repeated word in a book still follows its distinctive neighbors after navigation is removed',() => {
+  const repeated = {text:'the'};
+  const reader = Array(100_000).fill(repeated);
+  reader[50100] = {text:'lighthouse'};
+  const original = [...Array(200).fill({text:'Menu'}),...reader];
+  const mapped = mapReadingWords(original,reader);
+  assert.equal(mapped[0],-1);
+  assert.equal(mapped[50299],50099);
+  assert.equal(mapped[50300],50100);
+  assert.equal(mapped[50301],50101);
+  assert.equal(mapped.at(-1),99999);
+});

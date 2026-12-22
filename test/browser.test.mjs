@@ -1,0 +1,474 @@
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { chromium, firefox, webkit } from 'playwright-core';
+import axe from 'axe-core';
+import { tone } from './audio-fixture.js';
+import { createApp } from '../server/index.js';
+import { createStore } from '../server/store.js';
+
+let browser;
+const engine = {chromium,firefox,webkit}[process.env.TEST_ENGINE || 'chromium'];
+if (!engine) throw new Error('Set TEST_ENGINE to chromium, firefox, or webkit.');
+before(async () => {
+  const fallback = engine === chromium ? ['/usr/bin/google-chrome','/usr/bin/chromium'] : [];
+  const executablePath = [process.env.TEST_BROWSER,engine.executablePath(),...fallback].find(file => file && existsSync(file));
+  browser = await engine.launch({executablePath});
+});
+after(async () => browser?.close());
+
+const prose = 'The first ferry crosses the bay at dawn. Stars fade as the sun comes up over the water. ';
+function article(url, revision = 1) {
+  const title = 'Crossing the bay ' + revision;
+  const text = prose.repeat(9);
+  const readerHtml = '<p>' + text + '</p><p><a href="https://example.org/more">Next article</a></p>';
+  return {
+    url, finalUrl:url, title, text, readerHtml, byline:'A. Reader', blocks:[], wordCount:text.split(' ').length,
+    originalHtml:`<!doctype html><html lang="en"><head><title>${title}</title><base href="${url}"></head><body><h1>${title}</h1>${readerHtml}</body></html>`,
+    scriptsDisabled:true, capturedAt:new Date().toISOString(), favicons:[], assets:{missing:0},
+  };
+}
+async function setup(t, {width = 1280, height = 850, capturePage, mobile = false} = {}) {
+  const store = createStore(':memory:');
+  const directory = mkdtempSync(join(tmpdir(),'voicesite-browser-'));
+  let calls = 0;
+  const app = createApp({
+    store, speechDirectory:directory, adminPassword:'browser-test',
+    speech:{generate:async input => tone(input)},renderEffects:async ({source}) => source,
+    capturePage:capturePage || (async url => article(url,++calls)),
+  });
+  const server = app.listen(0,'127.0.0.1');
+  await new Promise(resolve => server.once('listening',resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const context = await browser.newContext({viewport:{width,height},isMobile:mobile && engine !== firefox,hasTouch:mobile,baseURL:origin,reducedMotion:'reduce'});
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const errors = [];
+  page.on('pageerror',e => errors.push(e.message));
+  page.on('console',msg => { if (msg.type() === 'error' && !msg.text().startsWith('Failed to load resource')) errors.push(msg.text()); });
+  t.after(async () => {
+    await context.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await app.locals.shutdown();
+    rmSync(directory,{recursive:true,force:true});
+    assert.deepEqual(errors, []);
+  });
+  return {page,store,origin};
+}
+
+async function fit(page) {
+  await page.evaluate(() => document.fonts.ready);
+  const overflow = await page.evaluate(() => {
+    const failures = [];
+    if (document.documentElement.scrollWidth > innerWidth + 1) failures.push('document');
+    for (const el of document.querySelectorAll('button, select, input, a, textarea')) {
+      if (!el.getClientRects().length || el.closest('.skip,.sr-only') || el.closest('[hidden]')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.left < -1 || rect.right > innerWidth + 1) failures.push(el.id || el.outerHTML.slice(0,60));
+    }
+    return failures;
+  });
+  assert.deepEqual(overflow, [], 'Controls must stay inside the viewport');
+}
+async function accessibility(page) {
+  if (!await page.evaluate(() => !!window.axe)) await page.evaluate(axe.source);
+  const issues = await page.evaluate(async () => {
+    const result = await window.axe.run(document,{
+      runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']},
+      resultTypes:['violations'],
+    });
+    return result.violations.map(rule => ({rule:rule.id,nodes:rule.nodes.map(node=>[node.target,node.failureSummary])}));
+  });
+  assert.deepEqual(issues,[]);
+}
+async function submit(page, url) {
+  await page.fill('#url-input',url);
+  await page.locator('#capture-form button').click();
+}
+async function openArticle(page) {
+  await page.goto('/');
+  await submit(page,'example.org/story?chapter=2&view=full');
+  await page.waitForSelector('#reader-mode');
+  await page.waitForFunction(() => !document.getElementById('seek').disabled);
+}
+
+test('slow startup preserves typing, avoids a false empty archive and recovers a missing entry module',async t => {
+  const {page,store} = await setup(t);
+  const saved = store.save(article('https://example.org/start'));
+  await page.addInitScript(row => {
+    if (window !== window.top) return;
+    localStorage.setItem('voicesite.recentlyArchived.v1',JSON.stringify([row]));
+    localStorage.setItem('voicesite-studio',JSON.stringify({text:'Yesterday’s draft.'}));
+  },saved);
+  async function delayed(path, module, edit) {
+    const gate = Promise.withResolvers();
+    await page.route('**/' + module,async route => { await gate.promise; await route.continue(); },{times:1});
+    try {
+      await page.goto(path,{waitUntil:'commit'});
+      await edit();
+    } finally { gate.resolve(); }
+    await page.waitForLoadState('load');
+    assert.equal(await page.locator('#startup-error').count(),0);
+  }
+  await delayed('/','app.js',async () => {
+    await page.fill('#url-input','example.org/tomorrow');
+    assert.ok(await page.isDisabled('#capture-form button'));
+    assert.ok(await page.locator('#archive').isHidden());
+    await page.press('#url-input','Enter');
+  });
+  assert.equal(await page.inputValue('#url-input'),'example.org/tomorrow');
+  assert.ok(await page.isEnabled('#capture-form button'));
+  assert.equal(await page.locator('.archive-row').count(),1);
+  assert.ok(await page.locator('.archive-row').isVisible());
+  await delayed('/effect-studio','studio.js',async () => {
+    await page.fill('#script','My new draft.');
+    assert.ok(await page.isDisabled('#render'));
+  });
+  assert.equal(await page.inputValue('#script'),'My new draft.');
+  assert.ok(await page.isEnabled('#render'));
+  assert.match(await page.textContent('#reading'),/My new draft/);
+  await page.route('**/app.js',route => route.fulfill({contentType:'text/javascript',body:''}),{times:1});
+  await page.goto('/archive/'+saved.id);
+  assert.ok(await page.locator('#startup-error').isVisible());
+  assert.ok(await page.locator('#loading').isHidden());
+  await page.click('#startup-error button');
+  await page.waitForSelector('#reader-mode');
+  assert.equal(await page.textContent('#header-title'),saved.title);
+});
+
+test('home, samples, theme, help, URL validation and studio navigation', async t => {
+  const {page} = await setup(t);
+  await page.goto('/');
+  await fit(page);
+  await accessibility(page);
+  await page.getByRole('button',{name:'How Voicesite works'}).click();
+  assert.ok(await page.locator('#help').isVisible());
+  await page.keyboard.press('Escape');
+  await submit(page,'not an address');
+  assert.ok(await page.locator('#url-error').isVisible());
+  await submit(page,'https://example.org:80/article');
+  assert.ok(await page.locator('#url-error').isVisible());
+  await page.locator('.sample-cover').first().click();
+  await page.waitForSelector('.sample-cover[data-playing]');
+  await page.locator('.sample-cover').nth(1).click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-playing]').length === 1 && document.querySelectorAll('.sample-cover')[1].hasAttribute('data-playing'));
+  await page.locator('.sample-caption h3 button').nth(1).click();
+  await page.click('#transcript-play');
+  await page.waitForSelector('.sample-cover[data-playing]',{state:'detached'});
+  await page.keyboard.press('Escape');
+  await page.locator('.site-header [data-theme]').click();
+  await accessibility(page);
+  await page.locator('.site-nav a[href="/effect-studio"]').click();
+  await page.waitForSelector('#script');
+  assert.ok(await page.locator('body.dark-mode').count());
+  await fit(page);
+  await accessibility(page);
+  await page.fill('#script','A draft worth keeping.');
+  await page.fill('#script','A'.repeat(601));
+  assert.equal(await page.getAttribute('#script','aria-invalid'),'true');
+  await page.fill('#script','A'.repeat(12_001));
+  await page.click('[data-preset="expressive"]');
+  assert.match(await page.textContent('#status'),/shorter passage/);
+  await page.reload();
+  assert.equal(await page.inputValue('#script'),'A draft worth keeping.');
+  await page.click('#example');
+  await page.click('[data-preset="expressive"]');
+  assert.equal(await page.getAttribute('[data-preset="expressive"]','aria-pressed'),'true');
+  await page.reload();
+  assert.equal(await page.getAttribute('[data-preset="expressive"]','aria-pressed'),'true');
+});
+
+test('saving, sandbox narration, paused seek, reader, versions and browser-local history', async t => {
+  const {page,origin} = await setup(t);
+  await openArticle(page);
+  assert.equal(page.url(), origin + '/https://example.org/story?chapter=2&view=full');
+  await page.click('#play');
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  await page.click('#play');
+  await page.locator('#seek').evaluate(input => {
+    input.value = Number(input.max) * .5;
+    input.dispatchEvent(new Event('input')); input.dispatchEvent(new Event('change'));
+  });
+  assert.equal(await page.getAttribute('#play','aria-label'),'Play narration');
+  await page.click('#reader-mode');
+  await page.waitForSelector('#reader-title');
+  await page.click('#larger');
+  assert.equal(await page.locator('#reader-content').evaluate(el => getComputedStyle(el).fontSize),'22px');
+  await page.click('#play');
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  await page.click('#speed');
+  await page.click('[data-speed="1.5"]');
+  await page.selectOption('#voice','am_eric');
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  await page.click('#play');
+  if (await page.isEnabled('#generate-speech')) await page.click('#generate-speech');
+  await page.waitForFunction(() => document.getElementById('generate-speech').textContent.includes('Audio saved'));
+  await fit(page);
+  await accessibility(page);
+  await page.click('#page-menu');
+  await page.click('#recapture');
+  await page.waitForFunction(() => document.getElementById('versions').options.length === 2);
+  await page.click('#page-menu');
+  await page.selectOption('#versions',{index:1});
+  await page.waitForURL('**/*#snapshot=*');
+  await page.waitForSelector('#reader-mode');
+  assert.match(await page.textContent('#header-title'),/bay 1/);
+  await page.click('.archive-brand');
+  await page.waitForFunction(() => document.querySelectorAll('.archive-item').length === 2);
+  await page.locator('.pin').last().click();
+  assert.equal(await page.locator('.pin').first().getAttribute('aria-pressed'),'true');
+  await page.locator('.remove').first().click();
+  assert.equal(await page.locator('.archive-row').count(),1);
+  await page.click('#toast button');
+  assert.equal(await page.locator('.archive-row').count(),2);
+  await page.fill('#search','nonexistent');
+  await page.click('.empty button');
+  assert.equal(await page.locator('.archive-row').count(),2);
+  await page.reload();
+  assert.equal(await page.locator('.archive-row').count(),2);
+  await accessibility(page);
+});
+
+test('mobile widths, reader controls, speed, theme and editable title', async t => {
+  const {page} = await setup(t,{width:390,mobile:true});
+  await page.goto('/');
+  const widths = [320,360,390,480,600,680,701,721,820,940,1024];
+  for (const width of widths) {
+    await page.setViewportSize({width,height:820});
+    await fit(page);
+  }
+  await page.setViewportSize({width:360,height:740});
+  await openArticle(page);
+  await page.click('#reader-mode');
+  await page.click('#dark-mode');
+  await page.click('#header-title');
+  await page.fill('#header-url','example.com/next');
+  await page.keyboard.press('Enter');
+  await page.waitForURL('**/https://example.com/next');
+  await page.click('#reader-mode');
+  await page.waitForSelector('#reader-content');
+  await page.click('#speed');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getAttribute('#speed','aria-expanded'),'false');
+  await page.click('#page-menu');
+  for (const width of widths) {
+    await page.setViewportSize({width,height:740});
+    await fit(page);
+  }
+  await page.setViewportSize({width:360,height:740});
+  await page.keyboard.press('Escape');
+  await accessibility(page);
+  await page.goto('/effect-studio');
+  for (const width of widths) {
+    await page.setViewportSize({width,height:740});
+    await fit(page);
+  }
+});
+
+test('a cancelled request and a failed version lookup cannot replace a later page', async t => {
+  const waiting = Promise.withResolvers();
+  const {page} = await setup(t, {capturePage:async url => {
+    if (url.includes('slow')) await waiting.promise;
+    return article(url);
+  }});
+  await page.goto('/');
+  const started = page.waitForRequest('**/api/capture');
+  await submit(page,'example.org/slow');
+  await started;
+  await page.click('#cancel-loading');
+  await page.route('**/api/snapshots?url=*',route=>route.fulfill({status:502,contentType:'text/html',body:'unavailable'}));
+  await submit(page,'example.org/fast');
+  await page.waitForSelector('#reader-mode');
+  waiting.resolve();
+  await page.waitForFunction(() => document.getElementById('toast').textContent.includes('Other versions'));
+  assert.match(page.url(),/fast/);
+  await page.click('.archive-brand');
+  assert.equal(await page.locator('.archive-row').count(),1);
+});
+
+test('admin authentication, search and logout',async t => {
+  const {page,store} = await setup(t);
+  store.save(article('https://example.com/'));
+  await page.goto('/admin/recently-archived');
+  await page.waitForSelector('#admin-login');
+  await accessibility(page);
+  await page.fill('#admin-password','browser-test');
+  await page.click('#admin-login button');
+  await page.waitForSelector('#admin-list .archive-row');
+  await page.fill('#admin-search','missing');
+  assert.ok(await page.locator('#admin-list .empty').isVisible());
+  await page.click('#admin-logout');
+  await page.waitForSelector('#admin-login');
+  assert.equal(await page.locator('#admin-list .archive-row').count(),0);
+});
+
+test('studio renders, seeks by word, downloads WAVs and settings, and retires old comparisons on edit',async t => {
+  const {page} = await setup(t);
+  await page.goto('/effect-studio');
+  await page.fill('#script','The first ferry crosses the bay.');
+  await page.locator('#script').evaluate(el => el.setSelectionRange(10,15));
+  await page.click('[data-mark="italic"]');
+  assert.equal(await page.inputValue('#script'),'The first *ferry* crosses the bay.');
+  await page.click('#render');
+  await page.waitForSelector('#comparison');
+  await page.waitForFunction(() => [...document.querySelectorAll('audio')].every(audio => audio.duration === 4));
+  await page.locator('#reading button').first().focus();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => !document.getElementById('processed-audio').paused);
+  assert.ok(await page.locator('#processed-audio').evaluate(el => el.currentTime > .6));
+  await page.selectOption('#speed','1.5');
+  assert.equal(await page.locator('#processed-audio').evaluate(el => el.playbackRate),1.5);
+  await page.locator('#original-audio').evaluate(el => el.play());
+  await page.waitForFunction(() => document.getElementById('processed-audio').paused);
+  await fit(page);
+  await accessibility(page);
+  for (const [selector,name] of [['#original-download','voicesite-original.wav'],['#processed-download','voicesite-effects.wav'],['#save-settings','voicesite-effects.json']]) {
+    const [file] = await Promise.all([page.waitForEvent('download'),page.click(selector)]);
+    assert.equal(file.suggestedFilename(),name);
+    const bytes = await readFile(await file.path());
+    if (name.endsWith('.json')) assert.equal(JSON.parse(bytes).text,await page.inputValue('#script'));
+    else assert.equal(bytes.toString('ascii',0,4),'RIFF');
+    await file.delete();
+  }
+  await page.locator('#effects input[type="checkbox"]').first().click();
+  assert.ok(await page.locator('#comparison').isHidden());
+  assert.equal(await page.getAttribute('#processed-download','href'),null);
+});
+
+test('saved pages resume locally in the right view without autoplay and allow starting over',async t => {
+  const {page} = await setup(t);
+  await openArticle(page);
+  await page.click('#reader-mode');
+  await page.waitForSelector('#reader-title');
+  await page.waitForFunction(() => !document.getElementById('seek').disabled);
+  await page.locator('#seek').evaluate(input => {
+    input.value = Number(input.max)*.45;
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new Event('change'));
+  });
+  await page.click('.archive-brand');
+  await page.waitForSelector('.archive-row .resume-note');
+  assert.match(await page.textContent('.resume-note'),/Resume at 4[0-9]%/);
+  await page.reload();
+  await page.click('.archive-row');
+  await page.waitForSelector('#reader-title');
+  await page.waitForFunction(() => !document.getElementById('seek').disabled);
+  assert.equal(await page.getAttribute('#play','aria-label'),'Play narration');
+  assert.ok(await page.locator('#seek').evaluate(el => el.valueAsNumber > Number(el.max)*.4));
+  await page.getByRole('button',{name:'Start over'}).click();
+  assert.equal(await page.inputValue('#seek'),'0');
+  await page.click('.archive-brand');
+  assert.equal(await page.locator('.resume-note').count(),0);
+});
+
+test('large version histories load in pages, including ties and a shared older version',async t => {
+  const {page,store} = await setup(t,{width:360});
+  const date = new Date().toISOString();
+  const url = 'https://example.com/versions';
+  const ids = Array.from({length:115},(_,i) => store.save({...article(url,i),capturedAt:date}).id);
+  await page.goto('/archive/' + ids[3]);
+  await page.click('#page-menu');
+  await page.waitForSelector('#older-versions');
+  assert.equal(await page.locator('#versions option').count(),51);
+  assert.equal(await page.inputValue('#versions'),ids[3]);
+  await page.click('#older-versions');
+  await page.waitForFunction(() => document.getElementById('versions').options.length === 101);
+  await page.click('#older-versions');
+  await page.waitForSelector('#older-versions',{state:'hidden'});
+  assert.deepEqual(await page.locator('#versions option').evaluateAll(items => items.map(item => item.value)),ids.toReversed());
+  assert.equal(await page.inputValue('#versions'),ids[3]);
+  await fit(page);
+  await page.click('#keep-page');
+  await page.click('.archive-brand');
+  assert.match(await page.locator('.archive-row h3').textContent(),/bay 3$/);
+});
+
+test('cold shared links skip gallery requests, isolate old article markup and support manual link copying',async t => {
+  const {page,store,origin} = await setup(t,{width:390});
+  const doc = article('https://example.org/legacy');
+  doc.readerHtml = '<h1>' + doc.title + '</h1><p class="hero" id="play" data-help>Morning light fills the room.</p><img src="https://example.org/legacy.jpg">';
+  const {id} = store.save(doc);
+  const requests = [];
+  page.on('request',req => requests.push(req.url()));
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    Object.defineProperty(navigator,'clipboard',{value:undefined,configurable:true});
+    localStorage.setItem('voicesite.darkMode','true');
+  });
+  await page.route('https://example.org/legacy.jpg',route => route.fulfill({status:200,body:'',contentType:'image/png'}));
+  await page.goto('/archive/'+id);
+  await page.waitForSelector('#reader-mode');
+  assert.ok(await page.locator('html.dark-mode').count());
+  assert.ok(!requests.some(url => url.includes('/media/') || url.includes('legacy.jpg')));
+  await page.click('#reader-mode');
+  await page.waitForSelector('#reader-content p');
+  assert.equal(await page.locator('#reader h1').count(),1);
+  assert.equal(await page.locator('#play').count(),1);
+  assert.equal(await page.locator('#reader-content .hero, #reader-content [data-help]').count(),0);
+  await page.click('#page-menu');
+  await page.click('#copy-link');
+  await page.waitForSelector('#share');
+  assert.equal(await page.inputValue('#share-url'),origin+'/'+doc.url+'#snapshot='+id);
+  await page.keyboard.press('Escape');
+  await page.click('.archive-brand');
+  assert.equal(await page.locator('.archive-row').count(),0);
+  assert.match(await page.locator('.hero-art').evaluate(img => img.currentSrc),/\/assets\/[a-f0-9]{16}\/media\/listening-small\.webp/);
+});
+
+test('a browser without persistent storage can still save, revisit, remove and undo in the current session',async t => {
+  const {page} = await setup(t);
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    Object.defineProperty(window,'localStorage',{get(){throw new DOMException('Storage blocked','SecurityError');}});
+  });
+  await openArticle(page);
+  await page.click('.archive-brand');
+  await page.waitForSelector('.archive-item');
+  assert.match(await page.textContent('#library-note'),/this visit only/);
+  await page.click('.archive-row');
+  await page.waitForSelector('#reader-mode');
+  await page.click('.archive-brand');
+  await page.click('.remove');
+  await page.click('#toast button');
+  assert.equal(await page.locator('.archive-row').count(),1);
+});
+
+test('slow captures can be cancelled before admin sign-in, invalid pages can be retried, and word clicks start audio',async t => {
+  let calls = 0;
+  const {page} = await setup(t,{capturePage:async url => {
+    if (!calls++) throw new Error('This page is unavailable.');
+    return article(url);
+  }});
+  await page.goto('/');
+  await page.selectOption('#capture-mode','browser');
+  await submit(page,'example.org/story');
+  await page.waitForSelector('.verification-dialog [data-login]');
+  assert.equal(calls,0);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#capture-form');
+  await page.selectOption('#capture-mode','auto');
+  await submit(page,'example.org/story');
+  await page.waitForSelector('#error-message');
+  assert.match(await page.textContent('#error-message'),/unavailable/);
+  await page.click('#retry');
+  await page.waitForSelector('#reader-mode');
+  await page.click('#reader-mode');
+  await page.waitForFunction(() => !document.getElementById('seek').disabled);
+  const {x,y} = await page.locator('#reader-content p').first().evaluate(p => {
+    const range = document.createRange();
+    const start = p.firstChild.data.indexOf('ferry');
+    range.setStart(p.firstChild,start);
+    range.setEnd(p.firstChild,start+5);
+    const rect = range.getBoundingClientRect();
+    return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};
+  });
+  await page.mouse.click(x,y);
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  await page.waitForFunction(() => document.getElementById('seek').valueAsNumber > 0);
+  assert.equal(calls,2);
+});

@@ -13,19 +13,25 @@ from phonemizer.backend.espeak.wrapper import EspeakWrapper
 EspeakWrapper.set_library(espeakng_loader.get_library_path())
 os.environ['ESPEAK_DATA_PATH'] = espeakng_loader.get_data_path()
 from kokoro import KModel, KPipeline
+from speech_text import speech_tokens
 if os.environ.get('KOKORO_THREADS'):
     torch.set_num_threads(int(os.environ['KOKORO_THREADS']))
 path = Path(os.environ['KOKORO_MODELS'])
-model = KModel(config=str(path / 'config.json'), model=str(path / 'kokoro-v1_0.pth')).to('cpu').eval()
-pipeline = KPipeline(lang_code='a', model=model, device='cpu')
+repo_id = 'hexgrad/Kokoro-82M'
+model = KModel(repo_id=repo_id, config=str(path / 'config.json'), model=str(path / 'kokoro-v1_0.pth')).to('cpu').eval()
+pipeline = KPipeline(lang_code='a', repo_id=repo_id, model=model, device='cpu')
 for line in sys.stdin:
     try:
         request = json.loads(line)
         text = request['text']
         spans = list(re.finditer(r'\S+', text))
         timings, parts, cursor, offset = {}, [], 0, 0.0
-        with torch.no_grad():
-            for result in pipeline(text, voice=str(path / 'voices' / (request['voice'] + '.pt')), speed=1):
+        lines = [speech_tokens(line, pipeline, model.vocab) for line in text.splitlines() if line.strip()]
+        if sum(len(t.phonemes or '') for line in lines for t in line) > 2400:
+            raise ValueError('Passage is too long to pronounce.')
+        voice = str(path / 'voices' / (request['voice'] + '.pt'))
+        with torch.inference_mode():
+            for result in (part for line in lines for part in pipeline.generate_from_tokens(line, voice=voice)):
                 samples = result.audio.detach().cpu().numpy()
                 duration = len(samples) / 24000
                 for token in result.tokens or []:
@@ -48,7 +54,7 @@ for line in sys.stdin:
         output = io.BytesIO()
         sf.write(output, np.concatenate(parts), 24000, format='WAV', subtype='PCM_16')
         response = {'audio': base64.b64encode(output.getvalue()).decode(), 'duration': offset, 'words': list(timings.values())}
-    except Exception as error:
-        response = {'error': str(error)}
+    except Exception:
+        response = {'error': 'speech_failed'}
     protocol.write(json.dumps(response) + '\n')
     protocol.flush()

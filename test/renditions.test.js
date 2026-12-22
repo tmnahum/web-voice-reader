@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { tone } from './audio-fixture.js';
 import { createRenditions } from '../server/renditions.js';
 
 const words = Array.from({length:160}, (_,i) => ({text:`word${i}.`,sentence:Math.floor(i/10)}));
 const input = {voice:'af_bella',view:'reader',words};
-const result = {audio:'UklGRg==',words:[{index:0,start:.1,end:.4}],duration:.5};
+const result = tone({text:'Hello'},.5);
 async function until(check) {
   for (let i=0;i<100;i++) { if (check()) return; await new Promise(r=>setTimeout(r,5)); }
   assert.fail('Generation did not reach the expected state');
@@ -95,4 +96,62 @@ test('click-to-read advertises saving, promotes the clicked chunk and its succes
     assert.equal(cached.status,'idle');
     assert.equal(calls.length,1);
   } finally {manager.close(); releases.forEach(r=>r()); f.cleanup();}
+});
+
+test('an interrupted clip and damaged legacy metadata do not prevent loading or repairing a page',async () => {
+  const {readFileSync,readdirSync,writeFileSync} = await import('node:fs');
+  const f = fixture();
+  let calls = 0;
+  const speech = {generate:async () => { calls++; return result; }};
+  let manager = createRenditions({directory:f.directory,speech,resume:false});
+  try {
+    const job = manager.ensure('repair',input);
+    await manager.chunk(job.id,0);
+    const clips = join(f.directory,'clips');
+    writeFileSync(join(clips,readdirSync(clips)[0]),'{');
+    writeFileSync(join(f.directory,'renditions','f'.repeat(64)+'.json'),'broken');
+    manager.close();
+    manager = createRenditions({directory:f.directory,speech});
+    assert.equal(manager.status(job.id).ready,0);
+    assert.deepEqual(await manager.chunk(job.id,0),result);
+    assert.equal(calls,2);
+    assert.equal(manager.status(job.id).ready,1);
+    for (const audio of ['invalid',result.audio.slice(0,-4)]) {
+      writeFileSync(join(clips,readdirSync(clips)[0]),JSON.stringify({...result,audio}));
+      assert.deepEqual(await manager.chunk(job.id,0),result);
+    }
+    assert.equal(calls,4);
+    manager.close();
+    const path = join(clips,readdirSync(clips)[0]);
+    writeFileSync(path,readFileSync(path,'utf8').slice(0,-10));
+    manager = createRenditions({directory:f.directory,speech});
+    assert.equal(manager.status(job.id).ready,0);
+    assert.deepEqual(await manager.chunk(job.id,0),result);
+    assert.equal(calls,5);
+    assert.throws(() => manager.status('f'.repeat(64)),{status:404});
+    manager.close();
+    writeFileSync(join(f.directory,'renditions',job.id+'.json'),'{');
+    manager = createRenditions({directory:f.directory,speech});
+    assert.equal(manager.ensure('repair',input).ready,1);
+  } finally { manager.close();f.cleanup(); }
+});
+
+test('full generation is bounded, idempotent and recoverable after shutdown during inference',async () => {
+  const f = fixture(), gate = Promise.withResolvers();
+  const manager = createRenditions({directory:f.directory,capacity:1,speech:{generate:() => gate.promise}});
+  try {
+    const job = manager.ensure('first',input);
+    const other = manager.ensure('second',input);
+    assert.ok(manager.generate(job.id).fullGeneration);
+    assert.ok(manager.generate(job.id).fullGeneration);
+    assert.throws(() => manager.generate(other.id),{status:429});
+    manager.close();
+    gate.reject(new Error('Worker stopped'));
+    await new Promise(resolve => setImmediate(resolve));
+    const restarted = createRenditions({directory:f.directory,speech:{generate:async()=>result}});
+    try {
+      await until(() => restarted.status(job.id).status === 'complete');
+      assert.equal(restarted.status(other.id).fullGeneration,false);
+    } finally { restarted.close(); }
+  } finally { manager.close();f.cleanup(); }
 });

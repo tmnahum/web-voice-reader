@@ -1,21 +1,68 @@
-import { readingSurface, wordAtTime, readingProgress, formatReadingTime, mapReadingWords } from './reading.js';
+import { readingSurface, wordAtTime, readingProgress, seekPoint, formatReadingTime, mapReadingWords } from './reading.js';
 import { createPlayback } from './playback.js';
 import { createRendition } from './rendition.js';
+import { createMediaControls } from './media-session.js';
+import { notify, preference, setPreference } from './common.js';
 
 const $ = id => document.getElementById(id);
 
-export function createPlayer() {
+export function createPlayer(openReader, saveProgress = () => {}) {
   // Narration stays fixed across view switches. Only the word mapping changes.
   let snapshot, rendition, words = [], speechMode = 'original';
   let mode = 'original', surface, preparation = 0, preparing = false;
-  let viewWords = [], toView = [], fromView = [], lastHighlight, following = true;
+  let tooLong = false, viewWords = [], toView = [], fromView = [], lastHighlight, following = true;
   let playback, frame, speed = 1, index = 0, clip = 0, currentWords = [];
   let position = null, completed = false;
   let savedAnchor = null, anchorRequest = null, anchorToken = 0;
+  let loadingTimer, pendingSeek, scrubbing = false;
+  let bookmark, lastSavedWord = -1, lastSavedView, lastSavedTime = 0, hasPosition = false;
+  function rememberPosition() {
+    if (!snapshot || !words.length || !hasPosition || (index === lastSavedWord && mode === lastSavedView)) return;
+    lastSavedWord = index;
+    lastSavedView = mode;
+    lastSavedTime = Date.now();
+    const point = mode !== speechMode && toView[index] >= 0
+      ? {view:mode,index:toView[index],length:viewWords.length}
+      : {view:speechMode,index,length:words.length};
+    saveProgress(snapshot,index > 0 && !completed ? point : null);
+  }
+  window.addEventListener('pagehide',rememberPosition);
+  document.addEventListener('visibilitychange',() => { if (document.hidden) rememberPosition(); });
+  function startOver() {
+    const playing = playback && !playback.paused;
+    reset();
+    index = 0;
+    position = pendingSeek = null;
+    completed = false;
+    rememberPosition();
+    if (mode === 'reader') surface?.restore({atTop:true});
+    else send({type:'restore',anchor:{atTop:true}});
+    if (playing) start(0);
+    else renderSaved();
+  }
+  const seek = $('seek');
+  const voice = $('voice');
+  function mediaSeek(seconds) {
+    if (!seek || seek.disabled || !Number.isFinite(seconds)) return;
+    seek.value = seconds;
+    seek.onchange();
+  }
+  const media = createMediaControls({
+    play:() => { if (!playback || playback.paused) $('play').click(); },
+    pause:() => { if (playback && !playback.paused) playback.toggle(); },
+    stop:() => { rememberPosition(); reset(); },
+    seekto:({seekTime}) => mediaSeek(seekTime),
+    seekbackward:({seekOffset = 10}) => mediaSeek(Number(seek.value) - seekOffset),
+    seekforward:({seekOffset = 10}) => mediaSeek(Number(seek.value) + seekOffset),
+  });
+  const savedVoice = preference('voice');
+  if ([...voice.options || []].some(item => item.value === savedVoice)) voice.value = savedVoice;
   const send = data => $('original').contentWindow?.postMessage({voicesite:true,...data}, '*');
 
   function mappedAnchor(anchor) {
     if (!anchor) return null;
+    if (anchor.atTop) return {index:0, atTop:true, top:0};
+    if (!Number.isInteger(anchor.index) || anchor.index < 0 || !Number.isFinite(anchor.top)) return null;
     let mapped = fromView[anchor.index] ?? -1;
     for (let i = anchor.index; mapped < 0 && i < fromView.length; i++) mapped = fromView[i];
     return mapped >= 0 ? {...anchor, index:mapped, top:anchor.top + (mode === 'original' ? $('original').getBoundingClientRect().top : 0)} : null;
@@ -32,6 +79,7 @@ export function createPlayer() {
   }
 
   function viewRead(at) {
+    pendingSeek = null;
     if (fromView[at] >= 0) return start(fromView[at]);
     // A word exclusive to the displayed view needs that view's rendition.
     selectNarration(viewWords);
@@ -41,6 +89,7 @@ export function createPlayer() {
 
   function restoreView() {
     const anchor = savedAnchor || (playback && following ? {index, top:window.innerHeight * .4} : null);
+    savedAnchor = null;
     if (mode === 'reader') surface?.setFollowing(following);
     else send({type:'follow', enabled:following});
     if (anchor) {
@@ -66,10 +115,7 @@ export function createPlayer() {
     else send({type:'follow', enabled:true});
   }
   $('follow-narration').onclick = () => { highlight(index); followNarration(); };
-  function showError(text) {
-    $('toast').textContent = text; $('toast').classList.add('visible');
-    setTimeout(() => $('toast').classList.remove('visible'), 4000);
-  }
+  const showError = text => notify(text);
 
   function highlight(i) {
     i = i < 0 ? -1 : (toView[i] ?? -1);
@@ -82,20 +128,36 @@ export function createPlayer() {
   function renderPlay() {
     const play = $('play');
     const active = Boolean(playback && !playback.paused);
-    play.textContent = active ? (playback.ready ? 'Ⅱ Pause' : 'Pause') : '▶ Play';
-    play.setAttribute('aria-label', active ? 'Pause reading' : 'Read aloud');
+    media.playing(active);
+    play.querySelector('span').textContent = active ? 'Pause' : 'Play';
+    play.toggleAttribute('data-playing', active);
+    play.setAttribute('aria-label', active ? 'Pause reading' : 'Play narration');
     play.title = active ? 'Pause reading' : 'Read aloud from here. Audio is generated as you listen.';
     play.setAttribute('aria-busy', String(active && !playback.ready));
   }
 
   function renderReadTime() {
     const estimate = $('read-time');
+    if (scrubbing) return;
     if (!words.length) {
+      if (seek) {
+        seek.disabled = true;
+        seek.value = 0;
+        seek.style.setProperty('--played', '0%');
+      }
       estimate.textContent = '0:00 / --:--';
       estimate.title = 'Preparing audio timeline';
       return;
     }
     const progress = readingProgress(words.length, rendition?.data?.chunks, index, position, completed);
+    media.position(progress,speed);
+    if (seek) {
+      seek.max = Math.max(.1,progress.total);
+      seek.value = progress.current;
+      seek.disabled = preparing || !progress.total || !rendition?.data?.chunks?.length;
+      seek.style.setProperty('--played', 100 * progress.current / (progress.total || 1) + '%');
+      seek.setAttribute('aria-valuetext', formatReadingTime(progress.current) + ' of ' + formatReadingTime(progress.total));
+    }
     const label = `${formatReadingTime(progress.current)} / ${progress.estimated ? '≈' : ''}${formatReadingTime(progress.total)}`;
     if (estimate.textContent !== label) estimate.textContent = label;
     const title = progress.estimated
@@ -117,7 +179,7 @@ export function createPlayer() {
     save.setAttribute('aria-busy', String(busy));
     save.title = 'Prepare the entire page in this voice for replay on Voicesite. You can press Play anytime.';
     if (preparing) save.textContent = 'Loading text…';
-    else if (!words.length) save.textContent = 'No readable text';
+    else if (!words.length) save.textContent = tooLong ? 'Text too long' : 'No readable text';
     else if (complete) {
       save.textContent = '✓ Audio saved';
       save.title = 'The entire page is saved in this voice on Voicesite.';
@@ -134,32 +196,55 @@ export function createPlayer() {
     words = value;
     speechMode = view;
     position = null;
+    pendingSeek = null;
     completed = false;
     rendition = words.length ? createRendition({
       snapshot, voice: $('voice').value, view: speechMode, words,
     }, renderSaved, showError) : null;
   }
 
-  function reset() {
+  function reset(keepControls = false) {
+    if (!keepControls) media.clear();
     closeSpeeds();
     playback?.close();
     playback = null;
+    scrubbing = false;
     cancelAnimationFrame(frame);
     highlight(-1);
     renderPlay();
     followChanged(true);
   }
 
-  function acceptWords(value) {
+  function acceptWords(value,limited = false) {
+    tooLong = limited;
+    clearTimeout(loadingTimer);
     preparing = false;
     lastHighlight = undefined;
     viewWords = value;
     const waiting = playback && !words.length;
-    if (!words.length) selectNarration(value);
+    if (!words.length || (!playback && !position && !index && !rendition?.saving && !rendition?.data?.fullGeneration && value.length && mode !== speechMode)) {
+      selectNarration(value);
+    }
+    if (bookmark && value.length) {
+      if (bookmark.view === mode && bookmark.length === value.length) {
+        index = lastSavedWord = bookmark.index;
+        lastSavedView = mode;
+        hasPosition = true;
+        savedAnchor = {index,top:window.innerHeight*.4};
+        if (!waiting) notify('Your listening position is saved.',{label:'Start over',run:startOver});
+      }
+      bookmark = null;
+    }
     toView = mapReadingWords(words, value);
     fromView = mapReadingWords(value, words);
     restoreView();
     renderSaved();
+    if (waiting && !words.length && mode === 'original' && openReader) return openReader();
+    if (limited && !words.length) {
+      if (waiting) reset();
+      notify('Narration supports up to 100,000 words per view.' + (mode === 'original' ? ' Try Reader for just the article.' : ''));
+      return;
+    }
     if (waiting) beginPlayback(playback, index);
     else rendition?.preload();
   }
@@ -172,9 +257,19 @@ export function createPlayer() {
     surface?.destroy();
     surface = null;
     if (mode === 'reader') {
-      surface = readingSurface($('reader'), acceptWords, viewRead, followChanged);
+      surface = readingSurface($('reader'), acceptWords, viewRead, followChanged, 100_000);
       surface.build();
-    } else send({type:'build', token});
+    } else {
+      clearTimeout(loadingTimer);
+      loadingTimer = setTimeout(() => {
+        if (preparation !== token || !preparing) return;
+        preparing = false;
+        renderSaved();
+        if (!words.length && playback && openReader) openReader();
+        else if (!words.length) notify('Text is unavailable in this layout. Try Reader.');
+      }, 10_000);
+      send({type:'build', token});
+    }
   }
 
   function tick() {
@@ -184,6 +279,8 @@ export function createPlayer() {
     const word = wordAtTime(currentWords, time);
     if (word) {
       index = rendition.data.chunks[clip].start + word.index;
+      hasPosition = true;
+      if (Date.now()-lastSavedTime >= 15_000) rememberPosition();
       highlight(index);
     } else highlight(-1);
     const updateTime = !position || position.chunk !== clip || Math.abs(position.time - time) >= .1;
@@ -195,26 +292,30 @@ export function createPlayer() {
   }
 
   function playbackChanged() {
+    if (playback?.paused) rememberPosition();
     renderPlay();
+    renderReadTime();
     tick();
   }
 
-  function start(at) {
-    reset();
+  function start(at, fraction) {
+    reset(true);
+    media.connect($('header-title').textContent || document.title, voice.selectedOptions[0]?.textContent || 'Narration');
     index = at;
-    position = null;
+    if (!Number.isFinite(fraction)) position = null;
+    pendingSeek = null;
     completed = false;
     playback = createPlayback(speed, playbackChanged, showError);
     renderPlay();
     followNarration();
     highlight(index);
     renderReadTime();
-    if (words.length || !preparing) beginPlayback(playback, at);
+    if (words.length || !preparing) beginPlayback(playback, at, fraction);
   }
 
   // Only the active session may advance the timeline. A seek, voice change
   // or navigation replaces it, even if an old request is still completing.
-  async function beginPlayback(session, at) {
+  async function beginPlayback(session, at, fraction) {
     try {
       if (!rendition) throw new Error('This page has no readable text.');
       const source = rendition;
@@ -228,15 +329,16 @@ export function createPlayer() {
         playbackChanged();
         renderReadTime();
         // Registration already prioritized the first clip on a cold start.
-        const result = await source.chunk(n, registered || n !== first);
+        const result = await source.chunk(n, registered || n !== first, session.signal);
         if (session !== playback) return;
         currentWords = result.words;
-        await session.playClip(result, words, source.data.chunks[n], n === first ? at : undefined);
+        await session.playClip(result, words, source.data.chunks[n], n === first ? at : undefined, n === first ? fraction : undefined);
       }
       if (session !== playback) return;
       reset();
       completed = true;
       index = 0;
+      rememberPosition();
       renderSaved();
     } catch (error) {
       if (session !== playback) return;
@@ -245,9 +347,38 @@ export function createPlayer() {
     }
   }
 
-  $('play').onclick = () => playback ? playback.toggle() : start(index);
+  if (seek) {
+    seek.oninput = () => {
+      scrubbing = true;
+      const value = Number(seek.value), total = Number(seek.max);
+      seek.style.setProperty('--played', 100 * value / total + '%');
+      seek.setAttribute('aria-valuetext', formatReadingTime(value) + ' of ' + formatReadingTime(total));
+      $('read-time').textContent = formatReadingTime(value) + ' / ' + formatReadingTime(total);
+    };
+    seek.onpointercancel = () => { scrubbing = false; renderReadTime(); };
+    seek.onchange = () => {
+      scrubbing = false;
+      if (!words.length) return;
+      const resume = playback && !playback.paused;
+      const target = seekPoint(words.length, rendition?.data?.chunks, Number(seek.value));
+      index = target.index;
+      position = target.position;
+      completed = false;
+      hasPosition = true;
+      rememberPosition();
+      if (resume) start(index, target.fraction);
+      else {
+        reset(true);
+        pendingSeek = target.fraction;
+        highlight(index);
+        renderReadTime();
+      }
+    };
+  }
+  $('play').onclick = () => playback ? playback.toggle() : start(index,pendingSeek);
   $('generate-speech').onclick = () => rendition?.save();
   $('voice').onchange = () => {
+    setPreference('voice', voice.value);
     const resume = Boolean(playback && !playback.paused);
     if (!resume) reset();
     selectNarration(words, speechMode);
@@ -257,13 +388,21 @@ export function createPlayer() {
   };
 
   const presets = $('speed-presets');
+  for (let step = 1; step <= 12; step++) {
+    const option = document.createElement('button');
+    option.type = 'button';
+    option.dataset.speed = step / 4;
+    option.textContent = step / 4 + '×';
+    presets.append(option);
+  }
   function closeSpeeds() {
     presets.hidden = true;
     $('speed').setAttribute('aria-expanded', 'false');
   }
 
-  function setSpeed(value) {
+  function setSpeed(value, persist = true) {
     speed = Math.max(.25, Math.min(3, Math.round(value * 100) / 100));
+    if (persist) setPreference('speed', speed);
     $('speed').textContent = `${speed}×`;
     $('speed').setAttribute('aria-label', `Reading speed ${speed}×. Choose a preset`);
     $('slower').disabled = speed <= .25; $('faster').disabled = speed >= 3;
@@ -285,22 +424,24 @@ export function createPlayer() {
   document.addEventListener('click', event => { if (!event.target.closest('.speed-picker')) closeSpeeds(); });
   document.addEventListener('keydown', event => { if (event.key === 'Escape' && !presets.hidden) { closeSpeeds(); $('speed').focus(); } });
   window.addEventListener('blur', closeSpeeds);
-  setSpeed(1);
+  setSpeed(Number(preference('speed',1)) || 1, false);
 
   window.addEventListener('message', event => {
     const data = event.data;
-    if (mode !== 'original' || event.source !== $('original').contentWindow || !data?.voicesite) return;
+    if (!snapshot || mode !== 'original' || event.source !== $('original').contentWindow || !data?.voicesite) return;
     if (data.type === 'anchor' && data.token === anchorToken) anchorRequest?.(data.anchor);
     if (data.type === 'follow' && typeof data.enabled === 'boolean') followChanged(data.enabled);
-    if (data.type === 'ready') prepare();
+    if (data.type === 'ready' && !viewWords.length) prepare();
     if (data.type === 'words' && data.token === preparation && Array.isArray(data.words)) {
-      acceptWords(data.words.filter(w => typeof w?.text === 'string' && Number.isInteger(w.sentence)));
+      if (data.words.length > 100_000 || data.words.some(w => typeof w?.text !== 'string' || !w.text || w.text.length > 600 || /\s/u.test(w.text) || !Number.isInteger(w.sentence))) return;
+      acceptWords(data.words,data.limited === true);
     }
     if (data.type === 'read' && Number.isInteger(data.index) && viewWords[data.index]) viewRead(data.index);
   });
-  $('original').addEventListener('load', () => { if (mode === 'original') prepare(); });
+  $('original').addEventListener('load', () => { if (mode === 'original' && !viewWords.length) prepare(); });
 
   function clearView() {
+    clearTimeout(loadingTimer);
     preparation++;
     surface?.destroy();
     surface = null;
@@ -309,12 +450,21 @@ export function createPlayer() {
     fromView = [];
   }
 
-  function setSnapshot(id) {
+  function setSnapshot(id,saved) {
+    rememberPosition();
+    bookmark = saved;
+    lastSavedWord = -1;
+    lastSavedView = null;
+    lastSavedTime = 0;
+    hasPosition = false;
     reset();
     clearView();
     snapshot = id;
+    tooLong = false;
     preparing = false;
     savedAnchor = null;
+    anchorRequest?.(null);
+    currentWords = [];
     index = 0;
     selectNarration([]);
   }

@@ -3,57 +3,126 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 export const voices = ['af_bella', 'am_michael', 'af_nicole', 'am_eric'];
-export function createSpeech({spawnWorker = spawn} = {}) {
-  let worker, active;
-  const queue = [], cache = new Map();
-  function pump() {
-    if (active || !queue.length) return;
-    if (!worker) {
-      worker = spawnWorker(process.env.KOKORO_PYTHON || 'python3', [fileURLToPath(new URL('./speech-worker.py', import.meta.url))], {stdio: ['pipe', 'pipe', 'inherit']});
-      const child = worker;
-      const fail = () => {
-        if (worker !== child) return;
-        worker = null;
-        if (active) { clearTimeout(active.timer); active.reject(new Error('Kokoro is unavailable. Check the local model configuration.')); active = null; }
-        for (const job of queue.splice(0)) job.reject(new Error('Kokoro worker stopped. Please retry.'));
-      };
-      child.on('error', fail); child.on('exit', fail); child.stdin.on('error', fail);
-      createInterface({input: child.stdout}).on('line', line => {
-        if (!active || worker !== child) return;
-        const job = active; active = null; clearTimeout(job.timer);
-        try {
-          const result = JSON.parse(line);
-          if (result.error) throw new Error(result.error);
-          cache.set(job.key, result);
-          while (cache.size > 20) cache.delete(cache.keys().next().value);
-          job.resolve(result);
-        } catch (error) { job.reject(error); }
-        pump();
-      });
+const script = fileURLToPath(new URL('./speech-worker.py', import.meta.url));
+const keyOf = ({voice,text}) => JSON.stringify({voice,text});
+const unavailable = () => Object.assign(new Error('Narration is temporarily unavailable. Try again shortly.'), {status:503});
+
+// A worker handles one inference at a time. Requests for the same utterance
+// share it, but each listener can leave without interrupting the others.
+export function createSpeech({spawnWorker = spawn, timeoutMs = 120_000, capacity = 12, cacheBytes = 32 * 1024 * 1024} = {}) {
+  let worker, active, closed = false, cachedBytes = 0;
+  const queue = [], cache = new Map(), jobs = new Map();
+
+  function finish(job, error, result) {
+    clearTimeout(job.timer);
+    jobs.delete(job.key);
+    for (const listener of job.listeners) {
+      listener.signal?.removeEventListener('abort',listener.cancel);
+      if (error) listener.reject(error);
+      else listener.resolve(result);
     }
-    active = queue.shift();
-    active.timer = setTimeout(() => worker?.kill(), 120000);
-    worker.stdin.write(JSON.stringify(active.input) + '\n');
+    job.listeners.clear();
   }
+
+  function stop(error) {
+    const child = worker;
+    worker = null;
+    if (active) finish(active,error);
+    active = null;
+    for (const job of queue.splice(0)) finish(job,error);
+    child?.kill('SIGKILL');
+  }
+
+  function launch() {
+    const child = spawnWorker(process.env.KOKORO_PYTHON || 'python3', [script], {stdio:['pipe','pipe','inherit']});
+    worker = child;
+    const fail = () => { if (worker === child) stop(unavailable()); };
+    child.on('error', fail);
+    child.on('exit', fail);
+    child.stdin.on('error', fail);
+    child.stdout.on('error', fail);
+    createInterface({input:child.stdout}).on('line', line => {
+      if (!active || child !== worker) return;
+      const job = active;
+      active = null;
+      try {
+        const result = JSON.parse(line);
+        if (result.error || typeof result.audio !== 'string' || !result.audio || !Array.isArray(result.words)) {
+          throw new Error('Invalid audio');
+        }
+        const bytes = Buffer.byteLength(line);
+        if (bytes <= cacheBytes) {
+          cache.set(job.key,{result,bytes});
+          cachedBytes += bytes;
+          while (cache.size > 20 || cachedBytes > cacheBytes) {
+            const oldest = cache.keys().next().value;
+            cachedBytes -= cache.get(oldest).bytes;
+            cache.delete(oldest);
+          }
+        }
+        finish(job,null,result);
+      } catch {
+        finish(job,new Error('This passage could not be narrated. Try another voice or passage.'));
+      }
+      pump();
+    });
+  }
+
+  function pump() {
+    if (active || !queue.length || closed) return;
+    // Prefer the latest seek, but let older work progress during steady use.
+    const cutoff = Date.now() - 30_000;
+    const next = queue.reduce((a,b) => {
+      if (a.created <= cutoff || b.created <= cutoff) return a.created <= b.created ? a : b;
+      return a.priority >= b.priority ? a : b;
+    });
+    queue.splice(queue.indexOf(next),1);
+    active = next;
+    try {
+      if (!worker) launch();
+      next.timer = setTimeout(() => stop(unavailable()),timeoutMs);
+      worker.stdin.write(next.key + '\n');
+    } catch { stop(unavailable()); }
+  }
+
   return {
     generate(input, signal, priority = 0) {
-      if (!voices.includes(input?.voice) || typeof input.text !== 'string' || !input.text.trim() || input.text.length > 600) return Promise.reject(new Error('Choose a curated voice and supply 1–600 characters.'));
-      const key = JSON.stringify(input);
-      if (cache.has(key)) return Promise.resolve(cache.get(key));
-      if (queue.length >= 12) return Promise.reject(new Error('Speech queue is full. Please retry shortly.'));
-      return new Promise((resolve, reject) => {
-        const job = {input, key, resolve, reject, priority};
+      if (closed) return Promise.reject(unavailable());
+      if (signal?.aborted) return Promise.reject(signal.reason);
+      if (!voices.includes(input?.voice) || typeof input.text !== 'string' || !input.text.trim() || input.text.length > 600) {
+        return Promise.reject(new Error('Choose a curated voice and supply 1–600 characters.'));
+      }
+      const key = keyOf(input);
+      if (cache.has(key)) return Promise.resolve(cache.get(key).result);
+      let job = jobs.get(key);
+      if (!job) {
+        if (queue.length >= capacity && active) {
+          return Promise.reject(Object.assign(new Error('Speech queue is full. Please retry shortly.'), {status:429}));
+        }
+        job = {key, priority, created:Date.now(), listeners:new Set()};
+        jobs.set(key,job);
         queue.push(job);
-        queue.sort((a,b) => b.priority - a.priority);
-        signal?.addEventListener('abort', () => { const index = queue.indexOf(job); if (index >= 0) { queue.splice(index, 1); reject(new Error('Cancelled')); } }, {once: true});
+      }
+      job.priority = Math.max(job.priority,priority);
+      return new Promise((resolve,reject) => {
+        const listener = {resolve,reject,signal,cancel() {
+          job.listeners.delete(listener);
+          reject(signal.reason);
+          // Keep the active worker warm. A second reader can still join it.
+          if (!job.listeners.size && job !== active) {
+            queue.splice(queue.indexOf(job),1);
+            jobs.delete(job.key);
+          }
+        }};
+        job.listeners.add(listener);
+        signal?.addEventListener('abort',listener.cancel,{once:true});
         pump();
       });
     },
     prioritize(input, priority) {
-      const key = JSON.stringify(input);
-      const job = queue.find(job => job.key === key);
-      if (job) { job.priority = Math.max(job.priority, priority); queue.sort((a,b) => b.priority - a.priority); }
+      const job = jobs.get(keyOf(input));
+      if (job) job.priority = Math.max(job.priority,priority);
     },
-    close() { worker?.kill(); },
+    close() { closed = true; stop(unavailable()); cache.clear(); cachedBytes = 0; },
   };
 }

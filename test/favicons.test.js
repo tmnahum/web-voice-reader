@@ -54,6 +54,31 @@ test('favicon API handles existing snapshots and shell includes the site favicon
   } finally { await new Promise(resolve => server.close(resolve)); store.close(); }
 });
 
+test('concurrent legacy icon requests share a lookup and back off unavailable sources', async t => {
+  const store = createStore(':memory:');
+  const saved = store.save({...doc, capturedAt:new Date().toISOString()});
+  let requests = 0;
+  const app = createApp({store, faviconLoader:async () => {
+    requests++;
+    await new Promise(resolve => setTimeout(resolve,20));
+    return [];
+  }});
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await app.locals.shutdown();
+  });
+  const request = async () => {
+    const response = await fetch('http://127.0.0.1:' + server.address().port + '/api/snapshots/' + saved.id + '/favicons');
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{icons:[]});
+  };
+  await Promise.all(Array.from({length:6},request));
+  await request();
+  assert.equal(requests,1);
+});
+
 test('viewer composes the badge at bottom right and discards icons after navigation', async () => {
   const { JSDOM } = await import('jsdom');
   const { readFileSync } = await import('node:fs');

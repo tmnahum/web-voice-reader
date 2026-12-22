@@ -13,6 +13,18 @@ function transport({resolveHost, respond}) {
   return {fetcher, calls, dispatchers};
 }
 
+test('leaving during DNS resolution releases the fetch without connecting', {timeout:1000}, async () => {
+  const pending = Promise.withResolvers(), controller = new AbortController();
+  const t = transport({resolveHost: () => pending.promise});
+  const request = t.fetcher('https://example.com/',undefined,controller.signal);
+  controller.abort();
+  await assert.rejects(request,{name:'AbortError'});
+  pending.resolve([{address:'1.1.1.1',family:4}]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(t.dispatchers.length,0);
+  assert.equal(t.calls.length,0);
+});
+
 test('redirects do not forward cookies, authorization, or browser headers and pin DNS', async () => {
   let resolutions = 0;
   const t = transport({resolveHost: async () => { resolutions++; return [{address:'1.1.1.1',family:4}]; }, respond: url => url.endsWith('/start') ? new Response('', {status:302,headers:{location:'/end','set-cookie':'secret=server-session'}}) : new Response('article', {headers:{'content-type':'text/html'}})});
