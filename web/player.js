@@ -145,12 +145,13 @@ export function createPlayer(openReader, saveProgress = () => {}) {
   function renderPlay() {
     const play = $('play');
     const active = Boolean(playback && !playback.paused);
+    const waiting = active && !playback.ready;
     media.playing(active);
-    play.querySelector('span').textContent = active ? 'Pause' : 'Play';
+    play.querySelector('span').textContent = waiting ? 'Generating…' : active ? 'Pause' : 'Play';
     play.toggleAttribute('data-playing', active);
-    play.setAttribute('aria-label', active ? 'Pause reading' : 'Play narration');
+    play.setAttribute('aria-label', waiting ? 'Generating audio. Pause reading' : active ? 'Pause reading' : 'Play narration');
     play.title = active ? 'Pause reading' : 'Read aloud from here. Audio is generated as you listen.';
-    play.setAttribute('aria-busy', String(active && !playback.ready));
+    play.setAttribute('aria-busy', String(waiting));
   }
 
   function renderReadTime() {

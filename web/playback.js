@@ -38,7 +38,7 @@ function bufferedClip(context, buffer, offset, rate, onended) {
 // Pause is user intent, including while a request or audio decode is pending.
 export function createPlayback(speed, onChange, showError) {
   const controller = new AbortController();
-  let context, audio, finishClip;
+  let context, audio, finishClip, wordStart = 0;
   let paused = false, closed = false;
 
   // Firefox may require user activation before a slow speech request completes.
@@ -103,11 +103,15 @@ export function createPlayback(speed, onChange, showError) {
       if (closed) return;
       chunk.duration = media.duration;
       media.playbackRate = speed;
+      wordStart = 0;
       if (Number.isFinite(seekFraction)) {
         media.currentTime = Math.min(seekFraction * media.duration, Math.max(0,media.duration - .01));
       } else if (seekIndex !== undefined) {
         const timing = result.words.find(word => word.index >= seekIndex - chunk.start);
-        if (timing) media.currentTime = timing.start;
+        if (timing) {
+          wordStart = timing.start;
+          media.currentTime = wordStart;
+        }
       }
       media.onplay = media.onpause = () => {
         if (audio !== media || media.ended || closed) return;
@@ -139,7 +143,8 @@ export function createPlayback(speed, onChange, showError) {
     signal:controller.signal,
     get paused() { return paused; },
     get ready() { return !!audio; },
-    get currentTime() { return audio?.currentTime; },
+    // Browsers can round the seek time down into the previous word.
+    get currentTime() { return audio ? Math.max(wordStart,audio.currentTime) : undefined; },
     set playbackRate(value) {
       speed = value;
       if (audio) audio.playbackRate = speed;

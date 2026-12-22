@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { createPlayer } from '../web/player.js';
 
-async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, seekDuringRegistration, timings, status = 'complete'} = {}) {
+async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, seekDuringRegistration, timings, chunks, status = 'complete'} = {}) {
   const dom = new JSDOM(readFileSync(new URL('../web/index.html',import.meta.url),'utf8'));
   const template = dom.window.document.getElementById('original-frame');
   template.replaceWith(template.content);
@@ -44,7 +44,7 @@ async function setup(t, {audioContext, mediaSession, saveProgress, earlyPlay, se
     }
     finish() { this.ended = true; this.pause(); queueMicrotask(() => this.onended?.()); }
   }
-  const rendition = {id:'test', status, chunks:[{start:0, ready:true}, {start:1, ready:true}]};
+  const rendition = {id:'test', status, chunks:chunks ?? [{start:0, ready:true}, {start:1, ready:true}]};
   const globals = {
     window:dom.window, document:dom.window.document, Audio,
     NodeFilter:dom.window.NodeFilter, CSS:{highlights:new Map()},
@@ -111,6 +111,7 @@ async function flush() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
 function assertPaused(button) {
   assert.equal(button.textContent.trim(), 'Play');
   assert.equal(button.getAttribute('aria-label'), 'Play narration');
+  assert.equal(button.getAttribute('aria-busy'),'false');
 }
 
 test('external pause and resume synchronize the button and its next action', async t => {
@@ -324,6 +325,23 @@ test('clicking a word starts generation while page registration is pending', asy
   assert.match(requests.at(-1).url, /chunks\/1$/);
 });
 
+test('a rounded media clock never highlights the word before a click',async t => {
+  const timings = [{index:0,start:0,end:2/3},{index:1,start:2/3,end:1}];
+  const {clips,message,runFrame} = await setup(t,{timings,chunks:[{start:0,ready:true}]});
+  const highlights = [];
+  document.getElementById('original').contentWindow.postMessage = data => {
+    if (data.type === 'highlight' && data.index >= 0) highlights.push(data.index);
+  };
+  message({type:'read',index:1});
+  await flush();
+  assert.equal(clips[1].currentTime,2/3);
+  clips[1].currentTime = .666666;
+  runFrame();
+  clips[1].currentTime = .7;
+  runFrame();
+  assert.deepEqual(highlights,[1]);
+});
+
 test('highlights follow the audio clock across jumps and gaps without repeating frames', async t => {
   const timings = [{index:0, start:0, end:.3}, {index:1, start:.4, end:.8}];
   const {clips, button, frames, runFrame} = await setup(t, {timings});
@@ -380,6 +398,7 @@ test('automatic lookahead leaves full save optional, with independent progress a
   assert.equal(save.textContent, 'Saving 1/4');
   assert.equal(save.disabled, true);
   assert.equal(clips[0].paused, false);
+  assert.equal(button.textContent.trim(),'Pause');
   await button.onclick();
   assert.equal(save.textContent, 'Saving 1/4');
 });
@@ -426,6 +445,14 @@ test('pause during a slow clip request is honored when the clip arrives', async 
   globalThis.fetch = () => pending.promise;
   clips[0].finish();
   await flush();
+  assert.equal(button.textContent.trim(),'Generating…');
+  assert.equal(button.getAttribute('aria-busy'),'true');
+  assert.match(button.getAttribute('aria-label'),/Generating.*Pause/);
+  assert.equal(button.disabled,false);
+  await button.onclick();
+  assertPaused(button);
+  await button.onclick();
+  assert.equal(button.textContent.trim(),'Generating…');
   await button.onclick();
   pending.resolve({ok:true, json:async () => ({audio:'', words:[], duration:1})});
   await flush();
@@ -434,6 +461,8 @@ test('pause during a slow clip request is honored when the clip arrives', async 
   assert.equal(frames.size, 0);
   await button.onclick();
   assert.equal(clips[1].paused, false);
+  assert.equal(button.textContent.trim(),'Pause');
+  assert.equal(button.getAttribute('aria-busy'),'false');
 });
 
 test('late polling cannot undo a save and polling stops at completion', async t => {

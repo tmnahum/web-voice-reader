@@ -6,6 +6,7 @@ export const voices = ['af_bella', 'am_michael', 'af_nicole', 'am_eric'];
 const script = fileURLToPath(new URL('./speech-worker.py', import.meta.url));
 const keyOf = ({voice,text}) => JSON.stringify({voice,text});
 const unavailable = () => Object.assign(new Error('Narration is temporarily unavailable. Try again shortly.'), {status:503});
+const busy = () => Object.assign(new Error('Speech queue is full. Please retry shortly.'), {status:429});
 
 // A worker handles one inference at a time. Requests for the same utterance
 // share it, but each listener can leave without interrupting the others.
@@ -68,11 +69,19 @@ export function createSpeech({spawnWorker = spawn, timeoutMs = 120_000, capacity
     });
   }
 
+  function promote(job,priority,playback) {
+    job.priority = Math.max(job.priority,priority);
+    // Once a listener needs this clip, a later prefetch cannot displace it.
+    job.playback ||= playback;
+  }
+
   function pump() {
     if (active || !queue.length || closed) return;
-    // Prefer the latest seek, but let older work progress during steady use.
+    // Serve listeners waiting for playback before speculative or full-page
+    // work. Preserve the starvation guard among requests of equal urgency.
+    const playback = queue.filter(job => job.playback);
     const cutoff = Date.now() - 30_000;
-    const next = queue.reduce((a,b) => {
+    const next = (playback.length ? playback : queue).reduce((a,b) => {
       if (a.created <= cutoff || b.created <= cutoff) return a.created <= b.created ? a : b;
       return a.priority >= b.priority ? a : b;
     });
@@ -86,7 +95,7 @@ export function createSpeech({spawnWorker = spawn, timeoutMs = 120_000, capacity
   }
 
   return {
-    generate(input, signal, priority = 0) {
+    generate(input, signal, priority = 0, playback = true) {
       if (closed) return Promise.reject(unavailable());
       if (signal?.aborted) return Promise.reject(signal.reason);
       if (!voices.includes(input?.voice) || typeof input.text !== 'string' || !input.text.trim() || input.text.length > 600) {
@@ -97,13 +106,18 @@ export function createSpeech({spawnWorker = spawn, timeoutMs = 120_000, capacity
       let job = jobs.get(key);
       if (!job) {
         if (queue.length >= capacity && active) {
-          return Promise.reject(Object.assign(new Error('Speech queue is full. Please retry shortly.'), {status:429}));
+          // Reclaim only queued background work. Full saves retry on 429.
+          const spare = playback && queue.filter(item => !item.playback)
+            .sort((a,b) => a.priority - b.priority)[0];
+          if (!spare) return Promise.reject(busy());
+          queue.splice(queue.indexOf(spare),1);
+          finish(spare,busy());
         }
-        job = {key, priority, created:Date.now(), listeners:new Set()};
+        job = {key, priority, playback, created:Date.now(), listeners:new Set()};
         jobs.set(key,job);
         queue.push(job);
       }
-      job.priority = Math.max(job.priority,priority);
+      promote(job,priority,playback);
       return new Promise((resolve,reject) => {
         const listener = {resolve,reject,signal,cancel() {
           job.listeners.delete(listener);
@@ -119,9 +133,13 @@ export function createSpeech({spawnWorker = spawn, timeoutMs = 120_000, capacity
         pump();
       });
     },
-    prioritize(input, priority) {
+    prioritize(input, priority, playback = true) {
       const job = jobs.get(keyOf(input));
-      if (job) job.priority = Math.max(job.priority,priority);
+      if (job) promote(job,priority,playback);
+    },
+    releasePlayback(input) {
+      const job = jobs.get(keyOf(input));
+      if (job && job !== active && job.listeners.size === 1) job.playback = false;
     },
     close() { closed = true; stop(unavailable()); cache.clear(); cachedBytes = 0; },
   };

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, firefox, webkit } from 'playwright-core';
 import axe from 'axe-core';
-import { tone } from './audio-fixture.js';
+import { speechFixture, tone } from './audio-fixture.js';
 import { createApp } from '../server/index.js';
 import { createStore } from '../server/store.js';
 
@@ -31,13 +31,13 @@ function article(url, revision = 1) {
     scriptsDisabled:true, capturedAt:new Date().toISOString(), favicons:[], assets:{missing:0},
   };
 }
-async function setup(t, {width = 1280, height = 850, capturePage, mobile = false} = {}) {
+async function setup(t, {width = 1280, height = 850, capturePage, mobile = false, speech} = {}) {
   const store = createStore(':memory:');
   const directory = mkdtempSync(join(tmpdir(),'voicesite-browser-'));
   let calls = 0;
   const app = createApp({
     store, speechDirectory:directory, adminPassword:'browser-test',
-    speech:{generate:async input => tone(input)},renderEffects:async ({source}) => source,
+    speech:speech || {generate:async input => tone(input)},renderEffects:async ({source}) => source,
     capturePage:capturePage || (async url => article(url,++calls)),
   });
   const server = app.listen(0,'127.0.0.1');
@@ -239,6 +239,48 @@ function highlightedWord() {
   const range = [...(CSS.highlights?.get('voicesite-reading') || [])][0];
   return range && !range.collapsed && range.getBoundingClientRect().width > 0 ? range.toString() : '';
 }
+
+test('clicking ahead while saving shows a pausable generation state and plays the selected passage next',async t => {
+  const {speech,started,finish} = speechFixture();
+  const {page,store} = await setup(t,{speech});
+  const paragraphs = Array.from({length:8},(_,i) => `<p>Part ${i}. ${prose.repeat(3)}</p>`);
+  paragraphs[5] = '<p><span id="target">Lighthouse</span> keepers watch the shore.</p>';
+  const saved = store.save({...article('https://example.org/priority'),originalHtml:paragraphs.join('')});
+  await page.goto('/archive/'+saved.id);
+  await page.waitForSelector('#seek:enabled');
+  await page.click('#generate-speech');
+  await page.waitForFunction(() => document.getElementById('generate-speech').textContent.startsWith('Saving '));
+  const play = page.locator('#play');
+  assert.equal(await play.innerText(),'Play');
+  const request = page.waitForRequest(req => /\/chunks\/\d+$/.test(req.url()));
+  await page.frameLocator('#original').locator('#target').click();
+  assert.equal((await request).postDataJSON().playback,true);
+  await page.waitForSelector('#play[aria-busy=true]');
+  assert.equal(await play.innerText(),'Generating…');
+  assert.equal(await play.isEnabled(),true);
+  for (const width of [320,375,680,720,820,1024]) {
+    await page.setViewportSize({width,height:800});
+    await fit(page);
+    assert.ok(await play.evaluate(button => {
+      const text = button.querySelector('span').getBoundingClientRect();
+      const bounds = button.getBoundingClientRect();
+      return text.left >= bounds.left && text.right <= bounds.right && button.scrollWidth <= button.clientWidth;
+    }),`Generating label must fit the button at ${width}px`);
+  }
+  await play.click();
+  assert.equal(await play.innerText(),'Play');
+  await play.click();
+  assert.equal(await play.innerText(),'Generating…');
+  assert.equal(started.length,1);
+  finish(tone(started[0]));
+  assert.match(started[1].text,/Lighthouse/);
+  finish(tone(started[1]));
+  await page.waitForSelector('#play[data-playing][aria-busy=false]');
+  assert.equal(await play.innerText(),'Pause');
+  assert.match(await page.textContent('#generate-speech'),/^Saving /);
+  await play.click();
+  assert.equal(await play.innerText(),'Play');
+});
 
 test('Back opens a readable original once and highlights the resumed narration',async t => {
   const {page,store} = await setup(t);

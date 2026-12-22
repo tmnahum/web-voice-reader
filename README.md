@@ -55,7 +55,11 @@ Text and existing alt text are available for playback immediately. OCR classific
 
 ### Playback and saved audio
 
-Text is grouped at sentence and block boundaries, targeting at most 450 characters per chunk. Long sentences split at word boundaries. Chunks always start from the same page-wide boundaries: clicking a word seeks to its Kokoro timestamp within its existing chunk instead of splitting and regenerating text from that word. Playback generates missing chunks as needed and queues two ahead. A word click prioritizes that chunk and the next two over earlier background chunks and stale lookahead. The latest click takes priority; any inference already running finishes before the prioritized work starts. Newly prepared pages target 100 characters in the opening part so playback can begin sooner.
+Text is grouped at sentence and block boundaries, targeting at most 450 characters per chunk. Long sentences split at word boundaries. Newly prepared pages target 100 characters in the opening part so playback can begin sooner. Clicking a word seeks to its Kokoro timestamp within its existing chunk.
+
+The player shows **Generating…** while it waits for audio. You can still press the button to pause. Once playback begins the button reads **Pause**, even if the rest of the page is still saving.
+
+The worker finishes the chunk already running, then prioritizes the selected passage over background saves and audio queued ahead. Playback also requests the next two chunks when space permits. A new click releases the previous request’s priority once no other reader is waiting for that clip. A full queue can give a background slot to playback, and full-page saves retry displaced work.
 
 **Save full audio** prepares the entire narration in the selected voice for replay on Voicesite. It shows the number of parts saved, then **Audio saved**. You can play or pause while it works. This server job continues after you pause or close the browser; interrupted jobs resume when the server starts. A failed job can be retried without losing completed clips. Each voice has its own audio. Playback speed is applied in the browser and does not regenerate anything.
 

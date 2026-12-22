@@ -5,6 +5,7 @@ import { resolve, join } from 'node:path';
 import { voices } from './speech.js';
 import { splitReading } from '../web/reading.js';
 import { logEvent } from './diagnostics.js';
+import { disconnectSignal } from './work.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const validId = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id);
@@ -123,7 +124,7 @@ export function createRenditions({speech, directory = process.env.SPEECH_DIR || 
       status:complete ? 'complete' : error ? 'error' : fullGeneration || generating ? 'generating' : 'idle',error};
   }
 
-  async function loadOrGenerate(part, input, priority) {
+  async function loadOrGenerate(part, input, priority, playback) {
     const file = clipPath(part.key);
     if (duration(part.key) !== undefined) {
       try {
@@ -135,7 +136,7 @@ export function createRenditions({speech, directory = process.env.SPEECH_DIR || 
       // Recover missing or interrupted files on demand.
       record(part.key,undefined);
     }
-    const result = await speech.generate(input,undefined,priority);
+    const result = await speech.generate(input,undefined,priority,playback);
     if (!validClip(result)) throw new Error('This passage could not be narrated. Please retry.');
     const seconds = Number.isFinite(result.duration) && result.duration >= 0 ? result.duration : null;
     try { save(file,{duration:seconds,audio:result.audio,words:result.words}); }
@@ -144,16 +145,29 @@ export function createRenditions({speech, directory = process.env.SPEECH_DIR || 
     return result;
   }
 
-  async function chunk(id,index,priority = 0) {
+  async function chunk(id,index,{priority = 0,playback = true,signal} = {}) {
     const job = get(id), part = job.chunks[index];
     if (!Number.isInteger(index) || !part) throw new Error('Speech chunk not found.');
     const input = {voice:job.voice,text:part.text};
-    if (priority) speech.prioritize?.(input,priority);
-    if (!pending.has(part.key)) {
-      const work = loadOrGenerate(part,input,priority).finally(() => pending.delete(part.key));
-      pending.set(part.key,work);
+    let entry = pending.get(part.key);
+    if (entry) {
+      speech.prioritize?.(input,priority,playback);
+    } else {
+      const work = loadOrGenerate(part,input,priority,playback).finally(() => pending.delete(part.key));
+      entry = {work,readers:0};
+      pending.set(part.key,entry);
     }
-    return pending.get(part.key);
+    if (!signal) return entry.work;
+    // Seeking aborts the old HTTP request. Only give up its place in the
+    // playback queue when no other reader is waiting for this same clip.
+    entry.readers++;
+    function leave() {
+      if (--entry.readers === 0 && pending.get(part.key) === entry) speech.releasePlayback?.(input);
+    }
+    if (signal.aborted) leave();
+    else signal.addEventListener('abort',leave,{once:true});
+    try { return await entry.work; }
+    finally { signal.removeEventListener('abort',leave); }
   }
 
   function saveQueue() {
@@ -199,7 +213,7 @@ export function createRenditions({speech, directory = process.env.SPEECH_DIR || 
         while (index < job.chunks.length && duration(job.chunks[index].key) !== undefined) index++;
         if (index < job.chunks.length) {
           try {
-            await chunk(id,index);
+            await chunk(id,index,{playback:false});
             if (closed) return;
             background.delete(id);
             background.set(id,index+1);
@@ -282,7 +296,7 @@ export function createRenditions({speech, directory = process.env.SPEECH_DIR || 
       const batch = ++priority * 4;
       for (let n = index; n < Math.min(index+3,job.chunks.length); n++) {
         if (duration(job.chunks[n].key) !== undefined) continue;
-        void chunk(id,n,batch + 3 - (n-index)).catch(error => {
+        void chunk(id,n,{priority:batch + 3 - (n-index),playback:n === index}).catch(error => {
           if (!closed && n === index && error.status !== 429) job.error = error.message;
         });
       }
@@ -324,7 +338,7 @@ export function installRenditions(app,store,renditions) {
     try {
       const index = Number(req.params.index);
       if (req.body?.playback === true) renditions.prioritize(req.params.id,index,false);
-      const result = await renditions.chunk(req.params.id,index);
+      const result = await renditions.chunk(req.params.id,index,{signal:disconnectSignal(res)});
       if (!res.destroyed) res.json(result);
     } catch (error) { fail(res,error,422); }
   });

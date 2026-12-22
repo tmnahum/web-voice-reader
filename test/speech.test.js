@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { splitReading } from '../web/reading.js';
 import { createSpeech } from '../server/speech.js';
+import { speechFixture } from './audio-fixture.js';
 import { createApp } from '../server/index.js';
 import { createStore } from '../server/store.js';
 
@@ -61,20 +62,13 @@ test('reading surface includes image alt in order and skips controls and hidden 
 });
 
 test('latest playback chunks jump ahead of queued background and stale lookahead', async () => {
-  const { EventEmitter } = await import('node:events');
-  const { PassThrough, Writable } = await import('node:stream');
-  const child = new EventEmitter(), started = [];
-  child.stdout = new PassThrough();
-  child.stdin = new Writable({write(data,encoding,callback) { started.push(JSON.parse(data)); callback(); }});
-  child.kill = () => child.emit('exit',0);
-  const speech = createSpeech({spawnWorker:()=>child});
+  const {speech,started,finish} = speechFixture();
   const input = text => ({voice:'af_bella',text});
-  const finish = () => child.stdout.write(JSON.stringify({audio:'wav',words:[]})+'\n');
   const active = speech.generate(input('already running'));
-  const background = speech.generate(input('earlier background'));
-  const stale = speech.generate(input('old lookahead'),undefined,4);
+  const background = speech.generate(input('earlier background'),undefined,0,false);
+  const stale = speech.generate(input('old lookahead'),undefined,4,false);
   const target = speech.generate(input('bottom clicked'),undefined,11);
-  const next = speech.generate(input('bottom next'),undefined,10);
+  const next = speech.generate(input('bottom next'),undefined,10,false);
   // Promoting an already queued clip must not create a second inference.
   speech.prioritize(input('earlier background'),12);
   try {
@@ -92,24 +86,26 @@ test('latest playback chunks jump ahead of queued background and stale lookahead
   } finally { speech.close(); }
 });
 
-async function speechFixture(options = {}) {
-  const {EventEmitter} = await import('node:events');
-  const {PassThrough,Writable} = await import('node:stream');
-  const workers = [], started = [];
-  const speech = createSpeech({...options,spawnWorker() {
-    const child = new EventEmitter();
-    workers.push(child);
-    child.stdout = new PassThrough();
-    child.stdin = new Writable({write(data,_,callback){ started.push(JSON.parse(data)); callback(); }});
-    child.kill = () => {child.killed = true;}; // A hung worker may never emit exit.
-    return child;
-  }});
-  const finish = (result = {audio:'wave',words:[]}) => workers.at(-1).stdout.write(JSON.stringify(result)+'\n');
-  return {speech,workers,started,finish};
-}
+test('a waiting listener keeps priority over background work and cannot be evicted by a seek',async t => {
+  const {speech,started,finish} = speechFixture({capacity:2});
+  t.after(() => speech.close());
+  const input = text => ({voice:'af_bella',text});
+  const active = speech.generate(input('working'));
+  const background = speech.generate(input('saving'),undefined,0,false);
+  const listener = speech.generate(input('another listener'));
+  const later = Date.now() + 32_000;
+  t.mock.method(Date,'now',() => later);
+  const clicked = speech.generate(input('clicked'),undefined,11);
+  await assert.rejects(background,{status:429});
+  finish(); await active;
+  assert.equal(started[1].text,'another listener');
+  finish(); await listener;
+  assert.equal(started[2].text,'clicked');
+  finish(); await clicked;
+});
 
 test('one speech worker shares a passage across requests and drops abandoned queued work',async t => {
-  const {speech,started,finish} = await speechFixture({capacity:1});
+  const {speech,started,finish} = speechFixture({capacity:1});
   t.after(() => speech.close());
   const one = new AbortController(), two = new AbortController();
   const input = {voice:'af_bella',text:'Listen.'};
@@ -127,7 +123,7 @@ test('one speech worker shares a passage across requests and drops abandoned que
 });
 
 test('the speech cache keeps a bounded amount of audio and skips oversized clips',async t => {
-  const {speech,started,finish} = await speechFixture({cacheBytes:44});
+  const {speech,started,finish} = speechFixture({cacheBytes:44});
   t.after(() => speech.close());
   const input = text => ({voice:'af_bella',text});
   async function generate(text,audio = 'wave') {
@@ -145,7 +141,7 @@ test('the speech cache keeps a bounded amount of audio and skips oversized clips
 });
 
 test('hung speech worker settles every request and the next worker can recover',async t => {
-  const {speech,workers,finish} = await speechFixture({timeoutMs:20});
+  const {speech,workers,finish} = speechFixture({timeoutMs:20});
   t.after(() => speech.close());
   const input = {voice:'am_eric',text:'Try again.'};
   await Promise.all([
