@@ -207,7 +207,7 @@
 #source-name,#asset-note{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 #asset-note{margin-top:7px}
 #older-versions{margin-top:10px}
-#keep-page{display:flex;margin-bottom:16px}
+#keep-page,#clear-site-cookies{display:flex;margin-bottom:16px}
 #page-options label{font-weight:600;font-size:13px;display:block;margin:20px 0 6px}
 #page-options select{width:100%;padding-inline:8px}
 .resave-row{gap:8px;flex-wrap:wrap}

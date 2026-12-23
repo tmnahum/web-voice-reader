@@ -2,6 +2,7 @@ import { archiveLinks } from './archive-links.js';
 import { verifyCapture } from './verification.js';
 import { setFavicon } from './favicon.js';
 import { createPlayer } from './player.js';
+import { createSiteCookies } from './site-cookies.js';
 import { setupLibrary, savedDate, snapshotPath } from './library.js';
 import { setupSamples } from './samples.js';
 import { setupTheme, preference, setPreference, requestJSON, notify, dismissNotice } from './common.js';
@@ -16,6 +17,19 @@ let releaseArchiveLinks, retry, darkMode, switchingView = false;
 // Let setMode load the chosen snapshot into a fresh frame instead.
 const originalFrame = $('original-frame');
 originalFrame.replaceWith(originalFrame.content);
+const siteCookies = createSiteCookies();
+
+function setOriginalSource(src = null) {
+  const frame = $('original');
+  if ((frame.getAttribute('src')?.split('?')[0] ?? null) === src) return;
+  siteCookies.disconnect();
+  // Navigating an attached iframe adds its own Back entries, including the
+  // blank page between articles. Start a fresh context with the same listeners.
+  frame.remove();
+  if (src) frame.src = src + (current.scriptsDisabled ? '' : siteCookies.connect(frame,current.finalUrl));
+  else frame.removeAttribute('src');
+  $('viewer').append(frame);
+}
 
 function syncPageTheme() {
   $('original').contentWindow?.postMessage({voicesite:true, type:'theme', dark:darkMode}, '*');
@@ -57,6 +71,7 @@ function closeOptions(focus = false) {
 $('page-menu').onclick = () => {
   if (!$('page-options').hidden) return closeOptions();
   $('keep-page').hidden = library.contains(current.id);
+  $('clear-site-cookies').hidden = !siteCookies.has(current.finalUrl);
   $('page-options').hidden = false;
   $('page-menu').setAttribute('aria-expanded','true');
 };
@@ -71,6 +86,12 @@ $('keep-page').onclick = () => {
   library.remember(current);
   closeOptions(true);
   notify('Added to your archive in this browser.');
+};
+$('clear-site-cookies').onclick = () => {
+  if (!current) return;
+  siteCookies.clear(current.finalUrl);
+  closeOptions(true);
+  notify('Cleared saved site cookies for ' + new URL(current.finalUrl).hostname + '.');
 };
 $('copy-link').onclick = async () => {
   const url = new URL(snapshotPath(current.url, current.id), location.origin).href;
@@ -107,7 +128,7 @@ function screen(name) {
     releaseArchiveLinks?.();
     releaseArchiveLinks = null;
     player.setSnapshot(null);
-    $('original').removeAttribute('src');
+    setOriginalSource();
     $('reader-content').replaceChildren();
     setFavicon();
     current = null;
@@ -175,9 +196,7 @@ function setMode(next) {
   $('original').hidden = reader;
   $('reader-mode').setAttribute('aria-pressed', String(reader));
   $('reader-mode').title = reader ? 'Show saved original' : 'Show reader view';
-  if (!reader && current && !$('original').getAttribute('src')) {
-    $('original').src = '/snapshots/' + encodeURIComponent(current.id) + '/original';
-  }
+  if (!reader && current) setOriginalSource('/snapshots/' + encodeURIComponent(current.id) + '/original');
   player.setMode(next);
 }
 
@@ -250,7 +269,7 @@ async function showSnapshot(id, signal, preserveView = false) {
     // A source may depend on the color scheme of the browser that captured it.
     $('original').style.colorScheme = ['light','dark'].includes(doc.capturedColorScheme) ? doc.capturedColorScheme : 'normal';
     player.setSnapshot(doc.id,progress);
-    $('original').removeAttribute('src');
+    if (next === 'reader') setOriginalSource();
     $('reader-title').textContent = doc.title;
     $('article-meta').textContent = [doc.byline || new URL(doc.finalUrl).hostname,
       Math.max(1, Math.ceil(doc.wordCount / 220)) + ' min read', doc.wordCount.toLocaleString() + ' words'].join(' · ');

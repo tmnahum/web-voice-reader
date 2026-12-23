@@ -23,12 +23,15 @@ The three short home-page recordings work with the Node service alone. For on-de
 - The viewer opens the saved layout. Use **Reader** for an article with adjustable text size. Select the page title to enter a different address. Press Escape to cancel editing.
 - **Page options** lets you open the live site, save a fresh copy, browse versions, copy a version link or keep a shared page locally. An unchanged resave updates the latest timestamp. A changed page gets a new version. Reader extraction uses [Mozilla Readability](https://github.com/mozilla/readability) with a sanitized fallback.
 - A version link retains the original query string and adds `#snapshot=<id>`. Legacy `/archive/<id>` links open the same snapshot and update the address bar.
+- Saved pages with scripts can remember preferences such as dismissed popups. Open **Page options → Clear site cookies** to forget them for that site. This option appears when the site has saved cookies.
 - **Your archive** holds up to 100 recent entries in this browser. Search by title or URL, sort, pin, remove, or undo a removal. Saving a page adds it to the list. Viewing a shared version adds it only if you choose **Add to your archive**. If local storage is unavailable, the list lasts until the page is reloaded.
 - Try the three sample recordings or open their transcripts before saving anything. **Effect Studio** accepts your own short script.
 
 ## Read aloud
 
-Footnote numbers, return links and section links stay inside the saved article in both layouts. The player skips footnotes by default. Open **Reading settings** (the sliders button) and turn on **Read footnotes** to hear each note once at its first reference. The voice says “Footnote:” before the note, then continues with the article. The setting is remembered in this browser and applies to **Save full audio** too.
+Footnote numbers, return links and section links stay inside the saved article in both layouts. In Original, publications such as Substack can display their own footnotes on hover when their scripts are available. Reader and script-free saves keep the links.
+
+The player skips footnotes by default. Open **Reading settings** (the sliders button) and turn on **Read footnotes** to hear each note once at its first reference. The voice says “Footnote:” before the note, then continues with the article. The setting is remembered in this browser and applies to **Save full audio** too.
 
 Press Play, select a word in the text, or drag the timeline to a new position. Seeking while paused stays paused. If you scroll away, select **Follow narration** to refresh the highlight, return to the spoken word and resume automatic scrolling. This also works while paused. Switching layouts keeps the current audio and maps the highlight to the corresponding words. Links remain navigable. Visible images are announced using their alt text when available.
 
@@ -106,6 +109,14 @@ An administrator can use **Wait for page** to review the browser before saving. 
 Every HTML/CSS fetch and redirect validates the destination and all DNS answers, rejects private/reserved addresses and URL credentials, and pins the connection to validated addresses. Redirect chains are limited to six requests and a 45-second overall fetch budget, with individual request timeouts. Declared and decoded response sizes are bounded, and connections are destroyed on completion or failure. Database writes use bound parameters rather than interpolating page content into SQL.
 
 Ordinary automatic HTML captures retain source JavaScript and live resources, including interactions such as dismissing subscription popups. Without scripts captures and browser-rendered captures disable source scripts; a nonce-authorized Voicesite bridge still supports reading, links, and appearance controls. Browser rendering waits for meaningful main content to remain stable for two seconds (five seconds for Reddit), with Reddit requiring a loaded post. Flattened shadow components retain their original inline styles and complete resolved styles in a priority layer. Identical resolved styles are shared without allowing source stylesheet selectors to override them. Browser snapshots retain the capture browser’s light/dark preference for source media queries; turning Voicesite dark mode off removes its overlay without forcing a light palette. The saved composed DOM includes open shadow roots and slotted content and does not rerun source hydration scripts. This preserves what loaded rather than returning to a loading screen; it does not load an entire infinite comment feed. The existing opaque-origin sandbox separates the source page from Voicesite; reader HTML is sanitized. These server protections do not make an untrusted source site safe to visit. Source URLs and query strings are saved verbatim, so URL-embedded tokens become part of the shared snapshot.
+
+### Cookies in saved pages
+
+In Original, scripts can use a local version of `document.cookie`. The viewer selects the exact origin of the final captured URL (scheme, hostname and port). A redirect, a page’s `<base>` tag or a parent-domain cookie cannot grant access to another site’s data. The frame keeps its opaque sandbox and requests credentialless loading where supported. A one-time connection gives the frame only the cookies that match the saved page’s path before its first script runs.
+
+Session cookies last for the tab. Cookies with an expiration can persist for up to 30 days in the browser profile. People using the same profile share those persistent preferences. Each site can keep up to 32 cookies. Each storage area holds up to 64 sites, with an in-memory fallback when storage is full or unavailable. Clearing removes this site’s persistent preferences and this tab’s session cookies.
+
+The viewer never imports login cookies, forwards these values as HTTP cookies or embeds them in snapshots or shared links. Scripts running on that saved site can read and transmit their own values, including through live resources. Choose **Without scripts** to prevent source scripts from running.
 
 ## Capacity, data and operations
 

@@ -16,7 +16,7 @@ export function appFixture({player, fetch, beforeLoad} = {}) {
   window.archiveLinks = () => {};
   window.setupSamples = () => () => {};
   beforeLoad?.(window);
-  for (const file of ['common.js', 'library.js', 'app.js']) {
+  for (const file of ['common.js', 'library.js', 'site-cookies.js', 'app.js']) {
     const script = source(file).replace(/^import .*;$/gm, '').replaceAll('import.meta.url', JSON.stringify('http://localhost/'+file));
     const exports = [...script.matchAll(/export (?:async )?function (\w+)/g)].map(match => match[1]);
     if (file === 'app.js') exports.push('saveUrl','navigate');

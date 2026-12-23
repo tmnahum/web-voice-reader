@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { chromium, firefox, webkit } from 'playwright-core';
 import axe from 'axe-core';
 import { speechFixture, tone } from './audio-fixture.js';
+import { capture } from '../server/capture.js';
 import { createApp } from '../server/index.js';
 import { createStore } from '../server/store.js';
 
@@ -644,17 +645,22 @@ test('cold shared links skip gallery requests, isolate old article markup and su
 });
 
 test('a browser without persistent storage can still save, revisit, remove and undo in the current session',async t => {
-  const {page} = await setup(t);
+  const {page} = await setup(t,{capturePage:async url => ({...article(url),scriptsDisabled:false})});
   await page.addInitScript(() => {
     if (window !== window.top) return;
-    Object.defineProperty(window,'localStorage',{get(){throw new DOMException('Storage blocked','SecurityError');}});
+    for (const area of ['localStorage','sessionStorage']) {
+      Object.defineProperty(window,area,{get(){throw new DOMException('Storage blocked','SecurityError');}});
+    }
   });
   await openArticle(page);
+  const saved = page.frameLocator('#original').locator('h1');
+  await saved.evaluate(() => { document.cookie = 'dismissed=1; Max-Age=300; Path=/'; });
   await page.click('.archive-brand');
   await page.waitForSelector('.archive-item');
   assert.match(await page.textContent('#library-note'),/this visit only/);
   await page.click('.archive-row');
   await page.waitForSelector('#reader-mode');
+  assert.equal(await saved.evaluate(() => document.cookie),'dismissed=1');
   await page.click('.archive-brand');
   await page.click('.remove');
   await page.click('#toast button');
@@ -694,6 +700,169 @@ test('slow captures can be cancelled before admin sign-in, invalid pages can be 
   await page.waitForSelector('#play[data-playing][aria-busy=false]');
   await page.waitForFunction(() => document.getElementById('seek').valueAsNumber > 0);
   assert.equal(calls,2);
+});
+
+test('the saved publication can initialize its own footnote hover in a sandboxed original',async t => {
+  const {page,store,origin} = await setup(t);
+  const url = 'https://example.substack.com/redirect';
+  const finalUrl = 'https://example.substack.com/p/story?edition=2&lang=en';
+  // Like Substack, the publication reads cookies and routes by location before
+  // it attaches its own handlers. Neither step should need viewer privileges.
+  const html = `<!doctype html><html lang="en"><head><title>At the pier</title><script>
+    document.documentElement.dataset.cookies = document.cookie;
+    document.cookie = 'publication=seen; path=/';
+    if (location.pathname + location.search === '/p/story?edition=2&lang=en') {
+      addEventListener('DOMContentLoaded', () => {
+        const ref = document.querySelector('.footnote-anchor').parentElement;
+        const hint = document.querySelector('#publication-hint');
+        ref.onpointerenter = () => { hint.hidden = false; };
+        ref.onpointerleave = () => { hint.hidden = true; };
+      });
+    }
+  </script></head><body><article>
+    <p>At the pier<span><a id="footnote-anchor-1" class="footnote-anchor" href="#footnote-1">1</a>
+      <span id="publication-hint" hidden>See <a href="./schedule">the schedule</a></span></span></p>
+    <p>${prose.repeat(15)}</p>
+    <div class="footnote"><a class="footnote-number" id="footnote-1" href="#footnote-anchor-1">1</a>
+      <p>The full note.</p></div></article></body></html>`;
+  const saved = await capture(url,async requested => {
+    if (requested !== url) throw new Error('No auxiliary resources');
+    return {url:finalUrl,body:Buffer.from(html),type:'text/html'};
+  });
+  const {id} = store.save(saved);
+  await page.context().addCookies([{url:origin,name:'viewer',value:'private'}]);
+  await page.goto('/archive/' + id);
+  await page.waitForSelector('#seek:enabled');
+  const version = page.url(), frame = page.frameLocator('#original');
+  const ref = frame.locator('.footnote-anchor'), hint = frame.locator('#publication-hint');
+  assert.deepEqual(await ref.evaluate(() => ({
+    origin:window.origin, base:document.baseURI, before:document.documentElement.dataset.cookies, after:document.cookie,
+  })),{origin:'null',base:finalUrl,before:'',after:'publication=seen'});
+  assert.equal(await page.evaluate(() => document.cookie),'viewer=private');
+  assert.ok(await hint.isHidden());
+  await ref.hover();
+  await hint.waitFor({state:'visible'});
+  await hint.getByRole('link').click();
+  await page.waitForURL(origin + '/https://example.substack.com/p/schedule');
+  await page.waitForSelector('#seek:enabled');
+  await page.goBack();
+  await page.waitForURL(version);
+  await page.waitForSelector('#seek:enabled');
+  assert.equal(await ref.evaluate(() => document.documentElement.dataset.cookies),'publication=seen');
+  await ref.hover();
+  await hint.waitFor({state:'visible'});
+  await frame.locator('article > p').last().hover();
+  await hint.waitFor({state:'hidden'});
+  await ref.click();
+  assert.ok(await frame.locator('.footnote-number').evaluate(el => el === document.activeElement));
+  assert.equal(page.url(),version);
+  assert.ok(version.endsWith('#snapshot=' + id));
+  assert.equal(store.read(id).originalHtml,saved.originalHtml);
+});
+
+test('saved cookies stay with the final site and browser profile, outside shared versions and HTTP cookies',async t => {
+  const {page,store,origin} = await setup(t);
+  const site = 'https://first.example.org';
+  function save(url,finalUrl = url) {
+    const doc = article(url);
+    doc.finalUrl = finalUrl;
+    doc.scriptsDisabled = false;
+    // An untrusted <base> cannot choose which site's storage is used.
+    doc.originalHtml = `<!doctype html><html><head><base href="${site}/"><script>
+      window.atStartup = document.cookie;
+      window.blocked = [];
+      for (const read of [() => localStorage, () => sessionStorage, () => parent.document,
+          () => Object.getOwnPropertyDescriptor(Document.prototype,'cookie').get.call(document)]) {
+        try { read(); } catch (error) { blocked.push(error.name); }
+      }
+    </script></head><body><article>${doc.readerHtml}</article></body></html>`;
+    return store.save(doc).id;
+  }
+  const first = save('https://redirect.example.org/start',site + '/p/article');
+  const next = save(site + '/p/another');
+  const outsidePath = save(site + '/about');
+  const sibling = save('https://second.example.org/p/another');
+  const insecure = save('http://first.example.org/p/article');
+  const redirect = save('https://redirect.example.org/same-address');
+  const frozen = store.save(article(site + '/p/no-scripts')).id;
+  const body = tab => tab.frameLocator('#original').locator('article');
+  async function open(tab,id) {
+    await tab.goto('/archive/' + id);
+    await tab.waitForSelector('#seek:enabled');
+    return body(tab).evaluate(() => window.atStartup);
+  }
+  const requests = [];
+  page.on('request', request => requests.push(request));
+  await page.context().addCookies([
+    {url:origin,name:'viewer',value:'private'}, {url:site,name:'live',value:'unrelated'},
+  ]);
+  assert.equal(await open(page,first),'');
+  const shared = page.url();
+  const secret = 'preference7f248';
+  const permanent = 'dismissed=' + secret;
+  const all = 'reading=now; ' + permanent;
+  assert.deepEqual(await body(page).evaluate((_,value) => {
+    document.cookie = value + '; Max-Age=3600; Path=/; Domain=.example.org; Secure';
+    document.cookie = 'reading=now';
+    document.cookie = 'viewer=overwritten; Domain=voicesite.test';
+    document.cookie = 'privileged=bad; HttpOnly';
+    return {cookies:document.cookie,blocked,origin:window.origin,hash:location.hash};
+  },permanent), {cookies:all,blocked:Array(4).fill('SecurityError'),origin:'null',hash:''});
+  await page.waitForFunction(() => Object.values(sessionStorage).some(s => s.includes('reading')));
+  assert.equal(await page.evaluate(() => document.cookie),'viewer=private');
+  assert.deepEqual((await page.context().cookies()).map(c => c.name).sort(),['live','viewer']);
+  assert.equal(await open(page,next),all);
+  assert.equal(await open(page,outsidePath),permanent);
+  for (const id of [sibling,insecure,redirect]) assert.equal(await open(page,id),'');
+  await body(page).evaluate(() => { document.cookie = 'another=separate; Max-Age=300; Path=/'; });
+  await page.waitForFunction(() => Object.values(localStorage).some(s => s.includes('separate')));
+  assert.equal(await open(page,first),all);
+  assert.equal(page.url(),shared);
+  assert.ok(!shared.includes(secret));
+  assert.ok(!JSON.stringify(store.read(first)).includes(secret));
+  const replay = await page.request.get('/snapshots/' + first + '/original?cookies=1');
+  const markup = await replay.text();
+  assert.ok(!markup.includes(secret));
+  assert.equal(markup.match(/<\/script>/gi).length,1,'saved markup cannot close the loader script early');
+  assert.doesNotMatch(replay.headers()['content-security-policy'],/allow-same-origin/);
+  const credentialless = await page.evaluate(() => 'credentialless' in HTMLIFrameElement.prototype);
+  for (const request of requests) {
+    const headers = await request.allHeaders();
+    if (credentialless && request.url().includes('/original?cookies=1')) assert.equal(headers.cookie,undefined);
+    const data = [request.url(),request.postData(),JSON.stringify(headers)].join(' ');
+    assert.ok(!data.includes(secret),'viewer requests must not forward stored cookie values');
+  }
+
+  const other = await browser.newContext({baseURL:origin});
+  t.after(() => other.close());
+  const otherPage = await other.newPage();
+  await otherPage.goto(shared);
+  assert.equal(await body(otherPage).evaluate(() => window.atStartup),'');
+  await body(otherPage).evaluate(() => { document.cookie = 'dismissed=second; Max-Age=3600; Path=/'; });
+  await otherPage.waitForFunction(() => Object.values(localStorage).some(s => s.includes('dismissed')));
+  assert.equal(await open(otherPage,first),'dismissed=second');
+  assert.equal(await body(page).evaluate(() => document.cookie),all);
+
+  const tab = await page.context().newPage();
+  assert.equal(await open(tab,first),permanent);
+  await page.click('#page-menu');
+  await page.click('#clear-site-cookies');
+  const cleared = tab => tab.frames().find(f => f.parentFrame() === tab.mainFrame())
+    .waitForFunction(() => document.cookie === '');
+  await Promise.all([cleared(tab),cleared(page)]);
+  await body(page).evaluate(() => { document.cookie = 'late=ignored'; });
+  assert.equal(await open(page,first),'');
+  await page.click('#page-menu');
+  assert.ok(await page.locator('#clear-site-cookies').isHidden());
+  assert.equal(await open(page,redirect),'another=separate');
+  assert.equal(await open(otherPage,first),'dismissed=second');
+  assert.equal(await page.evaluate(() => document.cookie),'viewer=private');
+
+  // Disabling scripts also disables the loader, even on an explicit request.
+  const response = await page.request.get('/snapshots/' + frozen + '/original?cookies=1');
+  assert.doesNotMatch(response.headers()['content-security-policy'],/allow-same-origin/);
+  assert.match(response.headers()['content-security-policy'],/script-src 'nonce-/);
+  assert.doesNotMatch(await response.text(),/site-cookies|document\.cookie/);
 });
 
 test('Substack footnotes and backlinks work in both layouts of a saved version, with optional inline speech',async t => {

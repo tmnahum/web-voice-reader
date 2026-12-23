@@ -147,6 +147,7 @@
             <a id="header-live-link" class="inline-link" target="_blank" rel="noopener noreferrer" aria-label="Open original website">Live site <svg class="icon" aria-hidden="true"><use href="/icons.svg#up-right"/></svg></a>
           </div>
           <button id="keep-page" class="inline-link" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg>Add to your archive</button>
+          <button id="clear-site-cookies" class="inline-link" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#trash"/></svg>Clear site cookies</button>
           <a class="inline-link" href="/#archive"><svg class="icon" aria-hidden="true"><use href="/icons.svg#library"/></svg>Your archive</a>
         </div>
       </div>
@@ -196,7 +197,7 @@
       <div class="article-end">End of saved page</div>
     </article>
     <template id="original-frame">
-      <iframe id="original" title="Archived original page" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" hidden></iframe>
+      <iframe id="original" title="Archived original page" credentialless sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" hidden></iframe>
     </template>
   </section>
 
@@ -224,6 +225,7 @@
   <p>Anyone with the URL can find saved versions. Avoid private links, sign-in codes and personal information. Your recent list and listening positions stay in this browser.</p>
   <h3>Choose how to save</h3>
   <p>Automatic capture opens the latest copy or saves a new one. Without scripts creates a fresh copy with site scripts disabled. Wait for page lets an administrator review a rendered page before saving.</p>
+  <p>Saved pages with scripts can remember preferences such as dismissed popups. Each site has separate cookies in this browser profile. Its scripts can read and send those values. Shared links don’t include them. Use Page options to clear them.</p>
   <h3>Read or listen</h3>
   <p>Choose Reader for a clean layout. Press Play or select any word to start there. Choose a voice and speed, or save the full narration for replay. Our four voices are designed for English. Pronunciation in other languages is approximate. Images and some styles still load from the live site.</p>
   <p>Use Reading settings in the player to include footnotes. You can always select a footnote number to jump to the note and its return link to go back.</p>
